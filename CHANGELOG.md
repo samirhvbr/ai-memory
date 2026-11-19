@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept scheduled mirror and online backups running when a native install
+  stores its configuration in the data directory and has no default
+  external configuration directory. (#2385)
+
 - Staged online backups under the wiki mutation and git locks so concurrent
   page writes, deletions and checkpoints cannot mix SQLite and wiki states.
   Released those locks before compressing the private staged archive. (#2361)
