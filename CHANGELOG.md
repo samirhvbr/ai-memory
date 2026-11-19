@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept the macOS menu bar status on the latest poll when an earlier response
+  arrived after a settings or lifecycle refresh. (#2383)
+
 - Staged online backups under the wiki mutation and git locks so concurrent
   page writes, deletions and checkpoints cannot mix SQLite and wiki states.
   Released those locks before compressing the private staged archive. (#2361)
