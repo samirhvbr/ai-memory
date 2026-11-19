@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Avoided scanning every pending wiki path for the next debounce deadline on
+  each filesystem notification, reducing watcher work during bulk edits. (#2354)
+
 - Staged online backups under the wiki mutation and git locks so concurrent
   page writes, deletions and checkpoints cannot mix SQLite and wiki states.
   Released those locks before compressing the private staged archive. (#2361)
