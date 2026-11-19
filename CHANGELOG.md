@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Resumed a reclaimed final session consolidation attempt after graceful
+  shutdown. The pending job stays claimable at the same attempt count after
+  restart, and a provider failure on that attempt still ends it. (#2360)
+
 - Staged online backups under the wiki mutation and git locks so concurrent
   page writes, deletions and checkpoints cannot mix SQLite and wiki states.
   Released those locks before compressing the private staged archive. (#2361)
