@@ -1,6 +1,6 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.14`
+**Current version:** `0.3.15`
 **Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `78370da51` (`v3.6.1`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
@@ -30,6 +30,15 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.15 - record the agents wired to the memory server on the workstation
+
+Installed the native ai-memory client hooks and MCP entry in Grok CLI and
+OpenCode, the hooks in Cursor, and the MCP entry in Claude Desktop, all pointing
+at `mem.shvia.org`. A real session confirmed capture for Grok, OpenCode and the
+`claude-pessoal` and `claude-blue3` Claude Code directories. Codex still waits for
+the person to trust its hooks. No code changed.
+[Server runbook](docs/mem-shvia-org.md)
 
 ## 0.3.14 - sync the fork and server with upstream v3.6.1
 

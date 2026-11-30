@@ -162,6 +162,38 @@ captures nothing, as before. Still open: that trust, the MacBook (silent since
 `AI_MEMORY_URL` is set, which it is not, and ShvIA Web sends through each person's
 `ai_memory_servers` row, checked with `shvia:ai-memory:verificar-destinos`.
 
+## Agents wired on the workstation, 30 November 2026
+
+The server had been moved to `3.6.1` by then; the native client on the workstation
+stayed at `3.4.7` and worked against it. Everything below was written with
+`ai-memory install-hooks` or `install-mcp` (`--server-url https://mem.shvia.org
+--apply`); the replaced files are copied to
+`~/.local/share/ai-memory/backup-clientes-20261130/` (names start with a dot, so
+list it with `ls -a`).
+
+| Agent | What was written | Checked with a real session |
+|---|---|---|
+| Claude Code, three config dirs (`~/.claude`, `~/.claude-pessoal`, `~/.claude-blue3`) | already wired on 15/11: ten shell hooks and an `env` block each, plus the HTTP MCP entry | yes: `claude-pessoal` and `claude-blue3` are capturing live; the default dir had no session in 48 h, its config checks out |
+| Codex | seven native hooks (15/11) | **no**: Codex reports them `modified` and skips them until the person trusts them in `/hooks` |
+| Grok CLI | `~/.grok/hooks/ai-memory.json`, `~/.grok/rules/ai-memory-handoff.md`, `[mcp_servers.ai-memory]` in `config.toml` | yes: one headless prompt gave an `agent_kind: grok` session with seven observations |
+| OpenCode 2.0.31 | plugin `~/.config/opencode/plugins/ai-memory-opencode2.ts`, `opencode.json` with `mcp.servers` | yes: one prompt gave an `open-code` session with three observations |
+| Cursor | `~/.cursor/hooks.json`; the existing `mcp.json` was left alone | no: needs the app opened |
+| Claude Desktop | `mcpServers.ai-memory` through `npx -y mcp-remote` (the other keys are untouched) | no: needs a full quit and relaunch; the same bearer token answers 200 on `/mcp` |
+
+Two properties worth knowing. Native hooks read the bearer token from
+`~/.local/share/ai-memory/auth-token` (mode 600), not from the environment, so they
+work for an app opened outside a terminal; the Cursor `mcp.json` entry instead
+reads `${env:AI_MEMORY_AUTH_TOKEN}` and fails with 401 unless Cursor is started from
+a shell that loaded the token. The MCP entries for Grok, OpenCode and Claude
+Desktop hold the token inline in files of mode 600, like the Claude Code and Codex
+configs already did.
+
+**Not wired:** Grok Bot (`/opt/Grok Bot`, an Electron agent that uses the machine
+through a local exec daemon). It keeps its own `~/.grokbot/settings.json` with an
+empty `mcpBoxServers` list and has no hook or MCP file the installer knows. Hermes,
+Copilot CLI and VS Code showed no use in the last two months, and Gemini is not
+installed. The MacBook and the other machines are still unchecked.
+
 ## Rehearsal for 3.4.2 to 3.4.4, 09/11/2026: it does not fit the disk
 
 The range is `v3.4.2` to `v3.4.4` (two releases, 161 commits) and brings two
