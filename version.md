@@ -1,6 +1,6 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.15`
+**Current version:** `0.3.16`
 **Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `78370da51` (`v3.6.1`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
@@ -30,6 +30,12 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.16 - take Cursor back out of the workstation wiring
+
+The person does not use Cursor, so the hooks file, the staged hook scripts and
+the `ai-memory` MCP entry were removed from it; the other agents are untouched.
+No code changed. [Server runbook](docs/mem-shvia-org.md)
 
 ## 0.3.15 - record the agents wired to the memory server on the workstation
 

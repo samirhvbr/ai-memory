@@ -177,14 +177,14 @@ list it with `ls -a`).
 | Codex | seven native hooks (15/11) | **no**: Codex reports them `modified` and skips them until the person trusts them in `/hooks` |
 | Grok CLI | `~/.grok/hooks/ai-memory.json`, `~/.grok/rules/ai-memory-handoff.md`, `[mcp_servers.ai-memory]` in `config.toml` | yes: one headless prompt gave an `agent_kind: grok` session with seven observations |
 | OpenCode 2.0.31 | plugin `~/.config/opencode/plugins/ai-memory-opencode2.ts`, `opencode.json` with `mcp.servers` | yes: one prompt gave an `open-code` session with three observations |
-| Cursor | `~/.cursor/hooks.json`; the existing `mcp.json` was left alone | no: needs the app opened |
+| Cursor | wired and then **removed the same day**, because the person does not use it: the hooks file, the staged hook scripts and the `ai-memory` entry of `~/.cursor/mcp.json` are gone (the entry had been added on 27/11 and read `${env:AI_MEMORY_AUTH_TOKEN}`) | not applicable; the app itself is still installed |
 | Claude Desktop | `mcpServers.ai-memory` through `npx -y mcp-remote` (the other keys are untouched) | no: needs a full quit and relaunch; the same bearer token answers 200 on `/mcp` |
 
 Two properties worth knowing. Native hooks read the bearer token from
 `~/.local/share/ai-memory/auth-token` (mode 600), not from the environment, so they
-work for an app opened outside a terminal; the Cursor `mcp.json` entry instead
-reads `${env:AI_MEMORY_AUTH_TOKEN}` and fails with 401 unless Cursor is started from
-a shell that loaded the token. The MCP entries for Grok, OpenCode and Claude
+work for an app opened outside a terminal; an MCP entry that reads
+`${env:AI_MEMORY_AUTH_TOKEN}` (the removed Cursor one did) fails with 401 unless the
+app is started from a shell that loaded the token. The MCP entries for Grok, OpenCode and Claude
 Desktop hold the token inline in files of mode 600, like the Claude Code and Codex
 configs already did.
 
