@@ -192,7 +192,33 @@ configs already did.
 through a local exec daemon). It keeps its own `~/.grokbot/settings.json` with an
 empty `mcpBoxServers` list and has no hook or MCP file the installer knows. Hermes,
 Copilot CLI and VS Code showed no use in the last two months, and Gemini is not
-installed. The MacBook and the other machines are still unchecked.
+installed. The MacBook is in the next section; the other machines are still unchecked.
+
+## Agents wired on the MacBook, 30 November 2026
+
+The MacBook had no client, no hooks and no MCP entry: its last session on the
+server was from 10/09/2026. Installed the release client pinned to the server's
+version (`AI_MEMORY_VERSION=3.6.1 sh install.sh`, checksum verified, into
+`~/.local/lib/ai-memory` with a link in `~/.local/bin`) and **no local server**
+(`ai-memory setup` was not run). The bearer came from the workstation over SSH
+into a shell variable, never printed or pasted; `install-hooks --apply` stored it in
+`~/Library/Application Support/ai-memory/auth-token` (mode 600). The startup log
+line of every command reads `server_url=http://127.0.0.1:49374/`; it is printed
+before the flag is applied, and the written files hold `mem.shvia.org` and no
+loopback address.
+
+| Agent | What was written | Checked with a real session |
+|---|---|---|
+| Claude Code (`~/.claude`) | native hooks in `settings.json`, HTTP MCP entry in `~/.claude.json` | yes: a one-word prompt through `claude-me` gave a `claude-code` session from `/Users/samir` with start, prompt, stop and end |
+| `claude-me`, `claude-b3` | nothing separate: both shell functions only move the credential store (`CLAUDE_SECURESTORAGE_CONFIG_DIR`) and read the same `~/.claude/settings.json` | covered by the row above |
+| Codex | seven native hooks in a new `~/.codex/hooks.json`, MCP entry in `config.toml` | no: waits for the person to trust the hooks in `/hooks` |
+| OpenCode | plugin `~/.config/opencode/plugins/ai-memory.ts` (the installer probed the version and chose the V1 plugin), new `opencode.json` | not yet |
+| Claude Desktop | `mcpServers.ai-memory` through `npx -y mcp-remote` | not yet: needs a full quit and relaunch |
+
+**Not wired:** Grok Bot.app (same as on the workstation), SShvTerm.app (unknown
+whether it runs an agent). ShvIA.app's Claude engine ignores the person's
+settings (`settingSources: []`); shvia-desktop PR #258 (1.45.0) makes its runner
+forward events through the native hook found in this `settings.json`.
 
 ## Rehearsal for 3.4.2 to 3.4.4, 09/11/2026: it does not fit the disk
 

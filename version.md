@@ -1,6 +1,6 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.16`
+**Current version:** `0.3.17`
 **Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `78370da51` (`v3.6.1`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
@@ -30,6 +30,14 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.17 - record the MacBook wiring to the memory server
+
+The MacBook had been silent since 10/09. Installed the 3.6.1 release client
+there with no local server, and wired Claude Code, Codex, OpenCode and Claude
+Desktop to `mem.shvia.org`. A real Claude Code session from the MacBook reached
+the server. Codex still waits for the person to trust its hooks. No code changed.
+[Server runbook](docs/mem-shvia-org.md)
 
 ## 0.3.16 - take Cursor back out of the workstation wiring
 
