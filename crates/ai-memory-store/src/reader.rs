@@ -134,25 +134,31 @@ fn history_visible(table: &str, now_param: &str) -> String {
 /// tells them how much is being hidden.
 pub(crate) fn readable_repository_filter(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
     first_param: usize,
 ) -> (String, Vec<Value>) {
-    let Some(viewer) = viewer else {
-        return (String::new(), Vec::new());
-    };
-    let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
-    let fragment = readable_repository_sql(
-        project_column,
-        &format!("?{user}"),
-        &format!("?{workspace}"),
-        &format!("?{project}"),
-    );
-    let bound = vec![
-        Value::Blob(viewer.as_bytes().to_vec()),
-        Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
-        Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
-    ];
-    (fragment, bound)
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => (String::new(), Vec::new()),
+        crate::ScopeCaller::ProxyUser => (
+            proxy_user_readable_repository_sql(project_column),
+            Vec::new(),
+        ),
+        crate::ScopeCaller::User(viewer) => {
+            let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
+            let fragment = readable_repository_sql(
+                project_column,
+                &format!("?{user}"),
+                &format!("?{workspace}"),
+                &format!("?{project}"),
+            );
+            let bound = vec![
+                Value::Blob(viewer.as_bytes().to_vec()),
+                Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
+                Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
+            ];
+            (fragment, bound)
+        }
+    }
 }
 
 /// [`readable_repository_filter`] with its three values written into the SQL
@@ -167,8 +173,8 @@ pub(crate) fn readable_repository_filter(
 /// Nothing here comes from a caller. The user id is a 16-byte UUID the store
 /// generated, rendered as a hex blob literal, and the other two values are
 /// compile-time constants, quoted defensively all the same. Both helpers build
-/// from [`readable_repository_sql`], so they cannot disagree about who may
-/// read what.
+/// from [`readable_repository_sql`] / [`proxy_user_readable_repository_sql`],
+/// so they cannot disagree about who may read what.
 ///
 /// The cost is one distinct SQL string per user, so a `prepare_cached`
 /// statement using this caches one entry per viewer. The cache is a bounded
@@ -176,22 +182,34 @@ pub(crate) fn readable_repository_filter(
 /// query should take [`readable_repository_filter`] instead.
 pub(crate) fn readable_repository_predicate(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
 ) -> String {
-    let Some(viewer) = viewer else {
-        return String::new();
-    };
-    let hex: String = viewer
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
-    readable_repository_sql(
-        project_column,
-        &format!("X'{hex}'"),
-        &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
-        &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => String::new(),
+        crate::ScopeCaller::ProxyUser => proxy_user_readable_repository_sql(project_column),
+        crate::ScopeCaller::User(viewer) => {
+            let hex: String = viewer
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
+            readable_repository_sql(
+                project_column,
+                &format!("X'{hex}'"),
+                &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
+                &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+            )
+        }
+    }
+}
+
+/// A repository a non-root trusted-proxy caller may read: any project except a
+/// private per-operator profile (`_profile.<user_id>`).
+fn proxy_user_readable_repository_sql(project_column: &str) -> String {
+    format!(
+        " AND {project_column} IN (SELECT pp.id FROM projects pp \
+                                   WHERE pp.name NOT LIKE '\\_profile.%' ESCAPE '\\')"
     )
 }
 
@@ -3515,8 +3533,9 @@ impl ReaderPool {
         &self,
         query: String,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHit>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
@@ -3525,7 +3544,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 4);
+                readable_repository_filter("pages.project_id", caller, 4);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
@@ -3695,16 +3714,17 @@ impl ReaderPool {
         query: String,
         limit: usize,
         expiry_cutoff_us: Option<i64>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let cutoff = expiry_cutoff_us.unwrap_or_else(now_us);
-        let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 4);
+        let (visible, visible_params) = readable_repository_filter("pages.project_id", caller, 4);
         let (kept, kept_params) =
             filter.sql("pages", numbered_placeholders(4 + visible_params.len()));
         self.with_conn(move |conn| {
@@ -3894,6 +3914,30 @@ impl ReaderPool {
         limit: usize,
         expiry_cutoff_us: Option<i64>,
     ) -> StoreResult<Vec<PageHit>> {
+        self.search_pages_for_project_filtered(
+            workspace_id,
+            project_id,
+            query,
+            limit,
+            expiry_cutoff_us,
+            PageFilter::default(),
+        )
+        .await
+    }
+
+    /// [`Self::search_pages_for_project`] returning only pages `filter` keeps.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn search_pages_for_project_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        query: String,
+        limit: usize,
+        expiry_cutoff_us: Option<i64>,
+        filter: PageFilter<'_>,
+    ) -> StoreResult<Vec<PageHit>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -3905,7 +3949,7 @@ impl ReaderPool {
                 authority_candidate_limit(limit),
                 expiry_cutoff_us,
                 false,
-                PageFilter::default(),
+                filter,
             )
             .await?;
         Ok(rerank_page_hits(candidates, limit))
@@ -5190,11 +5234,12 @@ impl ReaderPool {
     pub async fn recent_pages_global(
         &self,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 3);
+                readable_repository_filter("pages.project_id", caller, 3);
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
                         {descriptor} AS snip, \
@@ -6928,12 +6973,11 @@ impl ReaderPool {
             if ended_at.is_none() {
                 return Ok(SessionEndDisposition::Open);
             }
-            let current_observation_count: u64 = conn.query_row(
-                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
-                params![session_id.as_bytes()],
-                |row| row.get(0),
-            )?;
-            if current_observation_count > ended_observation_count {
+            if session_has_substantive_work_after_watermark(
+                conn,
+                session_id,
+                ended_observation_count,
+            )? {
                 Ok(SessionEndDisposition::ReEndWithNewWork)
             } else {
                 Ok(SessionEndDisposition::AlreadyEnded)
@@ -10074,10 +10118,11 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn pending_inbox_counts(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<InboxCount>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
-            let visible = readable_repository_predicate("p.id", viewer);
+            let visible = readable_repository_predicate("p.id", caller);
             let mut stmt = conn.prepare(&format!(
                 "SELECT w.name, p.name, COUNT(*) \
                  FROM agent_messages m \
@@ -10117,12 +10162,13 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<Vec<InboxEntry>> {
+        let caller = viewer.into();
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
-            let sender_visible = readable_repository_predicate("sp.id", viewer);
+            let sender_visible = readable_repository_predicate("sp.id", caller);
             let columns = crate::ops::MESSAGE_COLUMNS;
             // The sender names follow the message columns.
             let sender_at = columns.split(',').count();
@@ -10964,7 +11010,7 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<Handoff>> {
         let visible = readable_repository_predicate("project_id", viewer);
         self.with_conn(move |conn| {
@@ -11069,7 +11115,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         self.briefing_for_workspace_with_slot_visibility(
             workspace_id,
@@ -11089,7 +11135,7 @@ impl ReaderPool {
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
         slot_visibility: &ai_memory_core::SlotVisibility,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         let recent_limit = recent_pages_limit.clamp(1, 100) as i64;
         let slot_visibility = slot_visibility.clone();
@@ -11271,9 +11317,10 @@ impl ReaderPool {
     pub async fn memory_health_for_workspace(
         &self,
         workspace_id: WorkspaceId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<(u64, u64, u64)> {
-        self.memory_health_scoped(workspace_id, None, viewer).await
+        self.memory_health_scoped(workspace_id, None, viewer.into())
+            .await
     }
 
     /// Per-project variant of [`ReaderPool::memory_health_for_workspace`]:
@@ -11287,15 +11334,19 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<(u64, u64, u64)> {
         // A single project is already authorized by whoever resolved it.
-        self.memory_health_scoped(workspace_id, Some(project_id), None)
-            .await
+        self.memory_health_scoped(
+            workspace_id,
+            Some(project_id),
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn memory_health_scoped(
         &self,
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<(u64, u64, u64)> {
         self.with_conn(move |conn| {
             let now_us = jiff::Timestamp::now().as_microsecond();
@@ -11416,9 +11467,9 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<HealthDetail> {
-        self.health_detail_scoped(workspace_id, None, limit, viewer)
+        self.health_detail_scoped(workspace_id, None, limit, viewer.into())
             .await
     }
 
@@ -11433,8 +11484,13 @@ impl ReaderPool {
         limit: usize,
     ) -> StoreResult<HealthDetail> {
         // A single project is already authorized by whoever resolved it.
-        self.health_detail_scoped(workspace_id, Some(project_id), limit, None)
-            .await
+        self.health_detail_scoped(
+            workspace_id,
+            Some(project_id),
+            limit,
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn health_detail_scoped(
@@ -11442,7 +11498,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<HealthDetail> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with_conn(move |conn| {
@@ -11567,12 +11623,21 @@ impl ReaderPool {
 
     /// Look up a page's workspace and project names by page id.
     ///
+    /// `viewer` drops a page in a repository that user may not read, like
+    /// [`Self::search_pages`]; `None` resolves any workspace.
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn page_meta_by_id(&self, page_id: PageId) -> StoreResult<Option<PageMeta>> {
+    pub async fn page_meta_by_id(
+        &self,
+        page_id: PageId,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -11584,10 +11649,12 @@ impl ReaderPool {
                  JOIN workspaces w ON w.id = pg.workspace_id \
                  LEFT JOIN pages sp ON sp.id = pg.supersedes \
                  LEFT JOIN users au ON au.id = pg.author_id \
-                 WHERE pg.id = ?1 AND pg.is_latest = 1"
+                 WHERE pg.id = ?1 AND pg.is_latest = 1{visible}"
             );
+            let mut bound: Vec<Value> = vec![Value::Blob(page_id.as_bytes().to_vec())];
+            bound.extend(visible_params);
             let row_opt = conn
-                .query_row(&sql, params![page_id.as_bytes()], page_meta_from_row)
+                .query_row(&sql, params_from_iter(bound.iter()), page_meta_from_row)
                 .optional()?;
             row_opt.transpose()
         })
@@ -11595,18 +11662,27 @@ impl ReaderPool {
     }
 
     /// Look up a page's workspace and project names by its path (across all
-    /// workspaces and projects). Returns the first `is_latest = 1` match.
+    /// workspaces and projects). Returns the first `is_latest = 1` match,
+    /// ordered by workspace then project name so the result is deterministic.
     ///
     /// Used by the web search handler to resolve workspace/project for a hit
-    /// without a per-hit SQL join.
+    /// without a per-hit SQL join. `viewer` drops a page in a repository that
+    /// user may not read, like [`Self::search_pages`]; `None` resolves any
+    /// workspace.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn page_meta_by_path(&self, path: &str) -> StoreResult<Option<PageMeta>> {
+    pub async fn page_meta_by_path(
+        &self,
+        path: &str,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         let path = path.to_owned();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -11618,11 +11694,14 @@ impl ReaderPool {
                  JOIN workspaces w ON w.id = pg.workspace_id \
                  LEFT JOIN pages sp ON sp.id = pg.supersedes \
                  LEFT JOIN users au ON au.id = pg.author_id \
-                 WHERE pg.path = ?1 AND pg.is_latest = 1 \
+                 WHERE pg.path = ?1 AND pg.is_latest = 1{visible} \
+                 ORDER BY w.name, p.name \
                  LIMIT 1"
             );
+            let mut bound: Vec<Value> = vec![Value::Text(path)];
+            bound.extend(visible_params);
             let row_opt = conn
-                .query_row(&sql, params![path], page_meta_from_row)
+                .query_row(&sql, params_from_iter(bound.iter()), page_meta_from_row)
                 .optional()?;
             row_opt.transpose()
         })
@@ -11648,10 +11727,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<PageLinks> {
         let preview = self
-            .page_links_rows(workspace_id, project_id, path, viewer, None)
+            .page_links_rows(workspace_id, project_id, path, viewer.into(), None)
             .await?;
         Ok(PageLinks {
             links: preview.links,
@@ -11670,10 +11749,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<PageLinksPreview> {
-        self.page_links_rows(workspace_id, project_id, path, viewer, Some(limit))
+        self.page_links_rows(workspace_id, project_id, path, viewer.into(), Some(limit))
             .await
     }
 
@@ -11682,7 +11761,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
         limit: Option<usize>,
     ) -> StoreResult<PageLinksPreview> {
         self.with_conn(move |conn| {
@@ -11805,8 +11884,9 @@ impl ReaderPool {
         project_id: ProjectId,
         path: String,
         depth: u8,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<RelatedNode>> {
+        let caller = viewer.into();
         let depth = depth.clamp(1, RELATED_WALK_MAX_DEPTH);
         self.with_conn(move |conn| {
             let seed: Option<Vec<u8>> = conn
@@ -11827,7 +11907,7 @@ impl ReaderPool {
             // `pg.id` so the walk can continue from each neighbour. One
             // cutoff for every hop of this walk.
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
-            let visible = readable_repository_predicate("pg.project_id", viewer);
+            let visible = readable_repository_predicate("pg.project_id", caller);
             let ttl = not_expired("pg", "?2");
             let now = now_us();
             let outgoing = format!(
@@ -12041,13 +12121,14 @@ impl ReaderPool {
     pub async fn cross_project_edges(
         &self,
         scope: Option<(WorkspaceId, ProjectId)>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<CrossProjectEdge>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let visible = format!(
                 "{}{}",
-                readable_repository_predicate("fp.project_id", viewer),
-                readable_repository_predicate("tp.project_id", viewer),
+                readable_repository_predicate("fp.project_id", caller),
+                readable_repository_predicate("tp.project_id", caller),
             );
             // An edge to or from an expired page is hidden like the page
             // itself (#1141); `now` is bound at the placeholder each query
@@ -12258,9 +12339,10 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_projects_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(None, viewer).await
+        self.list_projects_with_stats_filtered(None, None, viewer.into())
+            .await
     }
 
     /// Return one row per project within one workspace.
@@ -12273,16 +12355,39 @@ impl ReaderPool {
     pub async fn list_projects_with_stats_for_workspace(
         &self,
         workspace: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(Some(workspace), viewer)
+        self.list_projects_with_stats_filtered(Some(workspace), None, viewer.into())
             .await
+    }
+
+    /// Return the summary for an exact workspace and project name pair.
+    ///
+    /// The counts and viewer filter match [`Self::list_projects_with_stats`].
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn project_stats_by_name(
+        &self,
+        workspace: &str,
+        project: &str,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Option<ProjectSummary>> {
+        let mut rows = self
+            .list_projects_with_stats_filtered(
+                Some(workspace.to_owned()),
+                Some(project.to_owned()),
+                viewer.into(),
+            )
+            .await?;
+        Ok(rows.pop())
     }
 
     async fn list_projects_with_stats_filtered(
         &self,
         workspace: Option<String>,
-        viewer: Option<UserId>,
+        project: Option<String>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<Vec<ProjectSummary>> {
         self.with_conn(move |conn| {
             // A repository's name is itself the leak here — client work from
@@ -12290,6 +12395,13 @@ impl ReaderPool {
             // project row, not only on the pages counted beside it.
             let visible = readable_repository_predicate("p.id", viewer);
             let ttl = not_expired("pg", "?2");
+            // Equality predicates let SQLite seek the unique project before
+            // it runs the aggregates, including on each dashboard refresh.
+            let scope = if project.is_some() {
+                "w.name = ?1 AND p.name = ?3"
+            } else {
+                "(?1 IS NULL OR w.name = ?1)"
+            };
             // A known observation need not be the newest activity. Aggregate
             // the three values so missing sources stay null, without a zero
             // fallback that would overtake a pre-epoch timestamp.
@@ -12310,12 +12422,16 @@ impl ReaderPool {
                  FROM workspaces w \
                  JOIN projects p ON p.workspace_id = w.id \
                  LEFT JOIN pages pg ON pg.workspace_id = w.id AND pg.project_id = p.id AND pg.is_latest = 1{ttl} \
-                 WHERE (?1 IS NULL OR w.name = ?1){visible} \
+                 WHERE {scope}{visible} \
                  GROUP BY w.id, p.id \
                  ORDER BY last_activity DESC NULLS LAST"
             ))?;
             let now = now_us();
-            let rows = stmt.query_map(params![workspace, now], |row| {
+            let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&workspace, &now];
+            if let Some(project) = &project {
+                bound.push(project);
+            }
+            let rows = stmt.query_map(params_from_iter(bound), |row| {
                 let workspace_id: Vec<u8> = row.get(0)?;
                 let workspace_name: String = row.get(1)?;
                 let project_id: Vec<u8> = row.get(2)?;
@@ -12593,14 +12709,15 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_workspaces_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<WorkspaceSummary>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             // In the join, not the WHERE: unreadable projects drop out of the
             // counts while the LEFT JOIN still yields the workspace row, and
             // the HAVING then removes workspaces left with nothing readable.
-            let visible = readable_repository_predicate("p.id", viewer);
-            let only_readable = if viewer.is_some() {
+            let visible = readable_repository_predicate("p.id", caller);
+            let only_readable = if caller != crate::ScopeCaller::Unrestricted {
                 " HAVING COUNT(DISTINCT p.id) > 0"
             } else {
                 ""
@@ -15892,9 +16009,11 @@ pub struct SessionObservationSnapshot<'c> {
 }
 
 /// Counts and "last of a kind" markers for one session, from one aggregate
-/// pass. A `*_at` field is the newest `created_at` of that kind (microseconds
-/// since the epoch), which is enough to seek straight to the row with an
-/// indexed `created_at <= ?` range instead of walking the session.
+/// pass. Most `*_at` fields are the newest `created_at` of that kind
+/// (microseconds since the epoch), which is enough to seek straight to the row
+/// with an indexed `created_at <= ?` range instead of walking the session;
+/// `first_session_start_at` is the earliest `session-start` so compactions and
+/// resumes do not shift a session's start time forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionKindSummary {
     /// Every row of the session.
@@ -15904,8 +16023,8 @@ pub struct SessionKindSummary {
     /// At least one prompt or tool use: the positive "real work" predicate
     /// [`SUBSTANTIVE_OBSERVATION_KIND_SQL`] also gives the writer.
     pub substantive: bool,
-    /// Newest `session-start`.
-    pub last_session_start_at: Option<i64>,
+    /// Earliest `session-start`.
+    pub first_session_start_at: Option<i64>,
     /// Newest `session-end`.
     pub last_session_end_at: Option<i64>,
     /// Newest `stop`.
@@ -16004,6 +16123,44 @@ pub const SESSION_LINE_TITLE_CHARS: usize = 80;
 pub const SUBSTANTIVE_OBSERVATION_KIND_SQL: &str =
     "kind IN ('user-prompt', 'pre-tool-use', 'post-tool-use')";
 
+/// Whether `session_id` has recorded any substantive observation (user prompt
+/// or tool call) *after* the first `ended_observation_count` rows in insertion
+/// (`rowid ASC`) order.
+///
+/// Both [`ReaderPool::session_end_disposition`] and
+/// [`crate::ops::admit_hook_session`] share this predicate so an empty resume
+/// (`SessionStart` + `SessionEnd` with no prompt or tool call) stays
+/// `AlreadyEnded` instead of rewriting the session page, refreshing the
+/// auto-handoff, and enqueueing another LLM consolidation pass (#2504).
+/// Ordering by `rowid ASC` stays aligned after observation pruning lowers
+/// `ended_observation_count` to the surviving row count.
+pub(crate) fn session_has_substantive_work_after_watermark(
+    conn: &Connection,
+    session_id: SessionId,
+    ended_observation_count: u64,
+) -> StoreResult<bool> {
+    let sql = format!(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM ( \
+                 SELECT kind FROM observations \
+                 WHERE session_id = ?1 \
+                 ORDER BY rowid ASC \
+                 LIMIT -1 OFFSET ?2 \
+             ) \
+             WHERE {SUBSTANTIVE_OBSERVATION_KIND_SQL} \
+         )"
+    );
+    let has_work: i64 = conn.query_row(
+        &sql,
+        params![
+            session_id.as_bytes(),
+            i64::try_from(ended_observation_count).unwrap_or(i64::MAX),
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(has_work != 0)
+}
+
 impl SessionObservationSnapshot<'_> {
     /// Rows this snapshot has deserialized into an [`Observation`] or a
     /// [`SessionLine`] so far. Aggregates and the prompt-title queries (the
@@ -16024,7 +16181,7 @@ impl SessionObservationSnapshot<'_> {
             "SELECT COUNT(*), \
                     COALESCE(SUM(kind = ?2), 0), \
                     COALESCE(MAX({SUBSTANTIVE_OBSERVATION_KIND_SQL}), 0), \
-                    MAX(CASE WHEN kind = ?3 THEN created_at END), \
+                    MIN(CASE WHEN kind = ?3 THEN created_at END), \
                     MAX(CASE WHEN kind = ?4 THEN created_at END), \
                     MAX(CASE WHEN kind = ?5 THEN created_at END), \
                     MAX(CASE WHEN kind = ?5 AND body <> '' THEN created_at END), \
@@ -16054,7 +16211,7 @@ impl SessionObservationSnapshot<'_> {
                     total: usize::try_from(row.get::<_, i64>(0)?).unwrap_or(usize::MAX),
                     prompts: usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX),
                     substantive: row.get::<_, i64>(2)? != 0,
-                    last_session_start_at: row.get(3)?,
+                    first_session_start_at: row.get(3)?,
                     last_session_end_at: row.get(4)?,
                     last_stop_at: row.get(5)?,
                     last_stop_with_body_at: row.get(6)?,

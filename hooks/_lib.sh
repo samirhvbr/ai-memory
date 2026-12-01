@@ -289,6 +289,22 @@ ai_memory_after_key() {
 
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
+    # Cursor stamps `cursor_version` on every hook payload (including when
+    # running `~/.claude/settings.json` hooks). Its tool events send a
+    # per-command `cwd` alongside `workspace_roots`, so prefer
+    # `workspace_roots[0]` over `cwd` for Cursor payloads and fall back to
+    # `cwd` only when `workspace_roots` is missing or empty (#2546).
+    if ai_memory_payload_has_top_level_key "$payload" "cursor_version"; then
+        if rest=$(printf '%s' "$payload" | ai_memory_after_key workspace_roots); then
+            raw=$(printf '%s' "$rest" \
+                | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
+                | head -n 1)
+            if [ -n "$raw" ]; then
+                ai_memory_json_unescape_path "$raw"
+                return 0
+            fi
+        fi
+    fi
     if rest=$(printf '%s' "$payload" | ai_memory_after_key cwd); then
         raw=$(printf '%s' "$rest" \
             | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
@@ -299,9 +315,8 @@ ai_memory_extract_cwd() {
         fi
     fi
     # Antigravity CLI sends `workspacePaths`, Cursor `workspace_roots`.
-    # Cursor never sends a usable `cwd`: `sessionStart` / `sessionEnd` omit it
-    # and its tool events send `cwd: ""`, so an empty match above must fall
-    # through to here rather than returning the empty string.
+    # Older Cursor payloads omit `cwd` on `sessionStart` / `sessionEnd` and
+    # send `cwd: ""` on tool events, so an empty match above falls through.
     for key in workspacePaths workspace_roots; do
         rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
         raw=$(printf '%s' "$rest" \
@@ -1030,6 +1045,13 @@ ai_memory_has_session_id_pin() {
     [ -n "$(printf '%s' "${AI_MEMORY_SESSION_ID:-}" | tr -d '[:space:]')" ]
 }
 
+ai_memory_read_session_id() {
+    [ -f "$1" ] || return 0
+    _amsid_line=""
+    IFS= read -r _amsid_line <"$1" 2>/dev/null || true
+    printf '%s\n' "$_amsid_line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
 ai_memory_session_id_qs() {
     agent="$1"; event="$2"; payload="${3:-}"
     if [ -n "$payload" ] && ai_memory_payload_has_session_id "$payload"; then
@@ -1041,15 +1063,22 @@ ai_memory_session_id_qs() {
     fi
     file=$(ai_memory_session_id_file "$agent")
     sid=""
-    if [ "$event" != "session-start" ] && [ -f "$file" ]; then
-        sid=$(sed -n '1p' "$file" 2>/dev/null)
-        [ -n "$(printf '%s' "$sid" | tr -d '[:space:]')" ] || sid=""
+    if [ "$event" != "session-start" ]; then
+        sid=$(ai_memory_read_session_id "$file")
+        if [ -n "$sid" ] && [ "$(ai_memory_read_session_id "$file.retired")" = "$sid" ]; then
+            sid=""
+        fi
     fi
     if [ -z "$sid" ]; then
         sid=$(ai_memory_new_session_id "$agent")
         dir=$(dirname "$file")
         mkdir -p "$dir" 2>/dev/null || true
-        printf '%s\n' "$sid" > "$file" 2>/dev/null || true
+        _am_tmp="$file.tmp.$$.$(ai_memory_ingest_key)"
+        if printf '%s\n' "$sid" > "$_am_tmp" 2>/dev/null; then
+            mv -f "$_am_tmp" "$file" 2>/dev/null || rm -f "$_am_tmp" 2>/dev/null || true
+        else
+            rm -f "$_am_tmp" 2>/dev/null || true
+        fi
     fi
     printf '&session_id=%s' "$(ai_memory_url_encode "$sid")"
 }

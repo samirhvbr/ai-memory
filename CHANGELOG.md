@@ -11,6 +11,292 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.6.6] - 2026-12-01
+
+### Fixed
+
+- Stopped the session recap from saying `Earlier rows of this window were not
+  read` when the window held exactly the 400 rows one recap reads. The recap
+  now compares the rows it read with the session's total, so the note appears
+  only when older rows exist. (#2559)
+
+- Stopped the profile harvester from stalling under `[profile] harvest_prompts
+  = "interactive"` when one batch of prompts came only from automation
+  sessions. The batch window is now counted over the prompts the filter keeps,
+  so the harvest mark moves on and later interactive prompts are read. (#2560)
+
+- Kept the ending of a long Cline prompt. The native hook's client cap, which
+  keeps the beginning and ending of a long prompt, did not look inside
+  Cline's `userPromptSubmit.prompt`, so the server cut the prompt to its
+  beginning and a trailing correction was lost. (#2562)
+
+- Validated the scope of a `/api/v1/search` request before answering a blank
+  `q`. A blank query with only `workspace` or only `project`, with more than
+  25 `scopes`, or with an unknown project answered `200 []`; it now gets the
+  same `400` or `404` as a request with a search term. A blank query with a
+  valid scope, or none, still answers `200 []`. (#2563)
+
+- Stopped `ai-memory uninstall` from pruning pre-existing empty hook groups,
+  untouched empty event arrays, or untouched empty parent hook maps (`hooks`,
+  `ai-memory`) across JSON hook configs, ZCode, Kiro CLI v2, and Antigravity
+  when removing ai-memory's own hooks. Only groups, events, and maps emptied by
+  the withdrawal are removed. (#2561)
+
+- Preserved the fallback IDs of newly starting Devin and ZCode sessions
+  during concurrent `finalize-session` cleanup, using atomic session-ID writes
+  and whitespace/CRLF-tolerant retirement checks across the native, shell, and
+  PowerShell hook bundles. (#2568)
+
+- Added service-neutral endpoint and proxy guidance when managed launches fail
+  against an unexpected HTTP service (including bound-project checkouts hitting
+  a foreign `404`), shared non-JSON response diagnostics across `GET`, `PATCH`,
+  and `POST` CLI requests, and prevented blank HTTP error bodies from leaving a
+  dangling colon. (#2572)
+
+- Fixed the secret scrubber in both `ai-memory-core` and `ai-memory-client`
+  letting GitLab (including GitLab 17.4+ dot-segmented routable tokens), npm
+  and PyPI tokens reach storage verbatim when passed on a command line (`glab
+  auth login --token`, `uv publish --token`, `poetry config pypi-token.pypi`,
+  `npm token revoke`), pasted into a prompt or written after a short `token:`
+  key. GitLab's documented token prefixes (`glpat-`, `gldt-`, `glrt-`,
+  `glcbt-` and the rest, except `glimt-`), npm `npm_` tokens and PyPI
+  `pypi-AgE…` tokens are now redacted as `gitlab_token`, `npm_token` and
+  `pypi_token` (and `[REDACTED CREDENTIAL]` in the client scrub). A
+  `Private-Token:` header, an `_authToken=` line or a `password =` line holding
+  a single cleanly redacted token keeps its key and specific marker, while
+  Tier-3 `auth_header` and bare `token` rules now redact composite values that
+  leave unredacted prefix or suffix bytes around a Tier-2 marker. (#2556, #2557)
+
+- Followed a redirect when downloading the local embedding model only when it stays on HTTPS, so the host's CDN hop keeps working while an `http` downgrade is refused. Every downloaded file is still checked against its pinned SHA-256 before the atomic rename. ([#2535](https://github.com/akitaonrails/ai-memory/pull/2535))
+
+- Documented Morse as an endpoint for the existing `openai-compat` provider.
+  (#2574)
+
+- Clarified why live Antigravity capture deliberately reads user prompts
+  exclusively from `transcriptPath` (`USER_INPUT` steps keyed by `step_index`,
+  preserving `operator_authored` `[profile]` provenance and per-step
+  deduplication) even when newer hook payloads include `lastUserInput`. (#2523)
+
+- Documented how to wire containerized Hermes Agent deployments (Docker
+  Compose) to `ai-memory`, including staging the `ai-memory` CLI binary inside
+  the Hermes image, persisting `~/.hermes` and the hook spool, and configuring
+  explicit `.ai-memory.toml` project scope and `[capture] ignore_paths` across
+  container mounts. (#2183)
+
+- Synced the `dsh` manual-bridge header emitted by `ai-memory install-hooks
+  --agent dsh` and `ai-memory setup-agent dsh` to include the required
+  `@deepseek-ai/dsh-hook-protocol@<dsh-version>` peer package alongside
+  `@deepseek-ai/dsh-hooks-claude-code@<dsh-version>`. (#2425)
+
+- Supported `scope: "profile"` in `memory_read_page` for both `path` and
+  `query` modes, authorizing reads with `ProjectAccess::Read` so non-root
+  operators can read shared team profiles (`[profile] share = "global"` or
+  `"workspace"`), enforcing `PRIVATE_PROFILE_NEEDS_USER` when `[profile] share =
+  "user"` has no database user, and constraining `query` mode to `profile/` so
+  non-profile pages in `default/_global` are not returned. (#2564)
+
+### Security
+
+- Updated `zip` to 9.9.0 in both the root workspace and `ai-memory-importer`
+  to remediate `zip-rs/zip2` security advisories, updated the Candle crates to
+  0.11.1 (removing the temporary `zip` git pin), and aligned `tokenizers` on
+  0.23 across the workspace. (#2573)
+
+- Isolated private per-operator profile scopes (`_profile.<user_id>`) from
+  non-root trusted-proxy callers (`ScopeCaller::ProxyUser`) across cross-project
+  MCP reads (`memory_query` global/scopes, `memory_recent`, `memory_read_page`
+  `related_walk`), `/api/v1/*`, `/web/*`, and `GET /recap`, refusing direct
+  reads with `403` and excluding `_profile.*` from search, recent, link-graph,
+  workspace, and project listings while preserving shared-scope and ordinary
+  project access. (#2564, GHSA-v4vw-rf7v-cxgf)
+
+## [3.6.5] - 2026-11-28
+
+### Security
+
+- Merged overlapping credential-tier redaction spans before rewriting in both
+  `ai-memory-core` and `ai-memory-client`, and added one-layer JSON string
+  escape decoding (with an invisible-preserving boundary pass) to
+  `ai-memory-client` and `Sanitizer::scrub`, preventing overlapping credential
+  rules from leaving unredacted prefix or suffix fragments in stored
+  observations and pages. (GHSA-m7mm-crc8-ffcq)
+
+### Changed
+
+- Documented LLMTR as an endpoint for the existing `openai-compat` provider. ([#2552](https://github.com/akitaonrails/ai-memory/pull/2552))
+
+### Fixed
+
+- Preserved hook fallback IDs when the server discards a `finalize-session`
+  event and reported the refusal. (#2519)
+- Scrubbed the embedding and OAuth SSE provider error bodies before they
+  could reach the health snapshot or the admin `llm-test` route. Those two
+  paths built their own error body without the provider-error helper, so a
+  credential-shaped string echoed by an upstream endpoint could have appeared
+  in operator-visible output ([#2534](https://github.com/akitaonrails/ai-memory/pull/2534))
+- Applied the readable-repository filter to `page_meta_by_id` and
+  `page_meta_by_path`, so a page in a restricted project is not resolved for a
+  viewer who cannot read that project. Also ordered the path lookup by
+  workspace and project name so the result is deterministic ([#2536](https://github.com/akitaonrails/ai-memory/pull/2536))
+- Hardened the user-mode systemd unit with the filesystem, kernel and
+  privilege protections the system unit already had (`ProtectSystem=full`,
+  `UMask=0077`, kernel/control-group restrictions). The unit still runs as the
+  invoking user with a writable data directory ([#2537](https://github.com/akitaonrails/ai-memory/pull/2537))
+- Preserved query signals when a project purge received a mismatched workspace and project ID (#2541).
+- Named the workspace and project when pending writes were empty (#2542).
+- Included the source page in skipped relation warnings (#2542).
+- Preferred `workspace_roots[0]` over per-command `cwd` for Cursor hook
+  payloads (identified by `cursor_version` or `agent=cursor`, including Cursor
+  running `~/.claude/settings.json` hooks) across the server, native CLI,
+  shell, and PowerShell extractors, falling back to `cwd` only when
+  `workspace_roots` is missing or empty. (#2546)
+- Armed the OpenCode V2 post-compaction anchor synchronously inside the
+  `context` hook from the opening `<conversation-checkpoint>` user message
+  instead of waiting for the async `session.compaction.ended` event, and
+  stopped `session.compaction.started` from clearing an already-armed
+  anchor, so step 1 carries the anchor and `system` stays identical across
+  steps to preserve the prompt cache. (#2551)
+
+## [3.6.4] - 2026-11-27
+
+### Fixed
+
+- Paused queued session consolidation when its LLM route ran out of credit
+  or quota. The pause survived restarts and kept pending jobs from spending
+  retries before the route could accept work again. ([#2499](https://github.com/akitaonrails/ai-memory/pull/2499))
+- Applied host-file permissions to `backup-agents` and `restore-agents` in
+  the POSIX container wrapper. Rootless Docker and Podman can now read and
+  write agent assets and archives under the invoking user's bind mounts.
+  These commands also use the existing host-file treatment on
+  SELinux-enforcing hosts.
+- Rejected pre-migration backups with missing or corrupt gzip trailers before
+  saving their receipts or starting the wiki migration.
+- File-based imports reject a `--manifest-out` path that resolves to one of
+  their input files. A dry run could otherwise replace the source document,
+  conversation, export, mapping file, or SQLite database with its manifest.
+- Fixed `reclaim-ledger-versions --drop-latest` answering "nothing to reclaim"
+  when only recognized live ledger heads were selected: the preview and the
+  `--confirm` report now count the selected heads' paths and rows, and report
+  heads apart from superseded versions. (#2513)
+- Stopped the `/web` Features page from reporting automatic learning as
+  "Scheduled" when only `[auto_improve] on_session_end` was set. The key has
+  no effect, since session-end triggering stays off and
+  `[auto_improve.scheduler]` runs reviews; the config template, the key's
+  documentation and the page's next step said otherwise. (#2515)
+- Scoped the project dashboard's summary query to the project being viewed,
+  avoiding aggregates for unrelated projects during recurring refreshes.
+- Preserved the current fallback session ID when `finalize-session` closes
+  a different session. The fallback clears only when its own session-end
+  is acknowledged, including when a later request in `--all` fails.
+- Fixed `ai-memory-wikisync sync --apply` against servers started with
+  `--http-stateful`. The companion initializes one MCP session before
+  checking tool capabilities and reuses it for conditional writes and deletes.
+- Native `antigravity-cli` `stop` hooks now emit `{"decision":""}` on stdout to
+  match Antigravity's documented `Stop` response contract and the shell and
+  PowerShell hook bundles. (#2521)
+- `ai-memory run antigravity` now recognizes `--resume` and `-r` (added in
+  Antigravity CLI 1.5.16 as aliases for `--conversation`) as explicit native
+  session selectors, preventing linked-session overrides and preserving exact
+  `finalize-session` targeting on exit. (#2522)
+- Updated `install-hooks --agent antigravity-cli` finalization guidance and the
+  Antigravity / Command Code documentation in `docs/support-matrix.md` and
+  `docs/managed-workstreams.md` to cover `ai-memory run` automatic
+  finalization (interactive and headless), `[sessions] idle_end_after_hours`,
+  and headless `agy -p --output-format json` `conversation_id` finalization.
+- Fixed `backup-agents` to archive Claude Desktop's `claude_desktop_config.json`
+  on Linux, from `$XDG_CONFIG_HOME/Claude` where `install-mcp` writes it.
+  `restore-agents` already restored the entry there. (#2528)
+- Fixed `backup-agents` and `restore-agents` on Windows to use Devin's
+  `%APPDATA%\devin` for its global `config.json`, `mcp_config.json` and skills,
+  where `install-mcp`, `install-hooks` and `install-skills` write them. A backup
+  no longer reads `%USERPROFILE%\.config\devin` in their place, and a restore
+  writes the entries back under the destination's `%APPDATA%\devin`. (#2530)
+- Forwarded `CODEX_HOME` and sibling agent config-home environment overrides
+  (`COPILOT_HOME`, `GEMINI_CLI_HOME`, `GROK_HOME`, `KIMI_CODE_HOME`,
+  `KIRO_HOME`, `HERMES_HOME`) through the POSIX and PowerShell container
+  wrappers so helper commands such as `backup-agents` and `restore-agents`
+  honor non-default agent homes. (#2508)
+
+## [3.6.3] - 2026-11-26
+
+### Fixed
+
+- Kept repository files and their sync state when their server pages
+  reappear before `ai-memory-wikisync` applies local deletions. (#986)
+- Kept validated MCP server and tool names from Antigravity CLI tool hooks
+  while retaining the metadata-only capture policy. (#2505)
+- Raised `ai-memory-wikisync`'s per-segment filename limit (`MAX_SEGMENT_BYTES`)
+  from 64 to 128 bytes so legitimate server-generated ASCII filenames (such as
+  ~80-byte auto-improve gotcha pages) no longer abort the entire project
+  export or sync batch, while keeping `MAX_PATH_BYTES` (180), `MAX_DEPTH` (8),
+  and fail-closed rejection of unsafe paths intact. (#2488)
+- Rule-based session pages now compute `started_at` and session duration from
+  the earliest `SessionStart` observation instead of the latest one, so
+  compacted or resumed sessions no longer lose the time spent before the last
+  compaction or resume. (#2502)
+- Resuming an ended session and exiting without a user prompt or tool call no
+  longer re-ends the session, rewrites its wiki page, refreshes its
+  auto-handoff, or enqueues a duplicate LLM consolidation job. `AlreadyEnded`
+  detection now requires substantive observations past the end watermark, and
+  ended-session consolidation jobs key their generation on
+  `ended_observation_count`. (#2504)
+
+## [3.6.2] - 2026-11-25
+
+### Security
+
+- Bypassed the `cap + 64 KiB` pre-scrub prefix window in hook `durable_body`
+  whenever `[sanitize].extra_patterns` is configured, so custom regexes that
+  depend on context past the overlap window (such as multi-line delimited
+  blocks or end-anchored `$` patterns) still redact secrets inside stored hook
+  bodies before truncation. Built-in-only deployments keep the bounded
+  `cap + 64 KiB` scrub window for multi-MiB tool responses.
+  (GHSA-qxwf-7hw8-qw28)
+
+### Fixed
+
+- Fixed `backup-agents` and `restore-agents` to honor `GROK_HOME` for Grok's
+  global `config.toml` and skills and `KIRO_HOME` for Kiro CLI's
+  `settings/mcp.json` and agent configs, the homes `install-mcp`,
+  `install-skills` and `install-hooks` write to. A backup no longer archives
+  the default `~/.grok` or `~/.kiro` in their place, and a restore writes the
+  entries back under the destination's home. (#2467)
+- Fixed `backup-agents` to archive OpenCode global skills from
+  `~/.config/opencode/skills`, which `restore-agents` already restored to the
+  OpenCode config root. (#2469)
+- Fixed `backup-agents` to archive Gemini CLI project skills from the
+  repository's `.gemini/skills`, which `restore-agents` already wrote back.
+  (#2472)
+- Fixed `backup-agents` to archive Gemini CLI plugins from `~/.gemini/plugins`,
+  the second plugin root the asset matrix lists beside Antigravity's. (#2477)
+- Kept spooled hook events queued instead of charging a retry when a request
+  deadline shorter than the 2 s connect budget expires while still connecting.
+  (#2465)
+- A Cursor `stop` whose `status` is `aborted` is stored as an interrupted
+  turn end, and one whose status is `error` as a failed turn end, as Claude
+  Code's `StopFailure` and Codex's `Interrupt` already are. Cursor has no
+  separate events for them, so both were stored like a turn that completed
+  (#2481).
+- Claude Code tool observations store each built-in tool's output text
+  instead of the escaped JSON of its result object: Bash and PowerShell
+  output, a Read's file text, the patch of an Edit or an overwriting Write, a
+  NotebookEdit's cell source, and Grep and Glob matches one per line.
+  Full-text search now finds words on every line of a Bash or Read result, an
+  Edit no longer stores the whole original file in place of its patch, and an
+  image or PDF read no longer stores base64 (#2480).
+- `[capture] ignore_paths` now holds for files a Claude Code shell command
+  changed without naming them. Claude Code 2.1.269 and later lists those files
+  and their diffs in `tool_response.bashEditDiff`, so a `make gen` that
+  rewrote an ignored file stored the file's old and new lines. A call that
+  changed an ignored file is now dropped, in its own checkout or another one,
+  and under an active policy a list that does not fit the documented shape
+  keeps only metadata (#2479).
+- OpenCode 2 plugin now persists lightweight per-session ownership markers on
+  disk so `session.deleted` still emits `session-end` (preserving subagent
+  `agent_id`, location ownership, and `session.moved` rebinding) after the
+  location plugin reloads, while ignoring uncaptured sessions and preventing
+  duplicate `session-end` deliveries. (#2485)
+
 ## [3.6.1] - 2026-11-24
 
 ### Fixed
@@ -6407,7 +6693,12 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.1...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.6...HEAD
+[3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
+[3.6.5]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.5
+[3.6.4]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.4
+[3.6.3]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.3
+[3.6.2]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.2
 [3.6.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.1
 [3.6.0]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.0
 [3.5.2]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.5.2

@@ -2420,6 +2420,80 @@ Hermes home's `skills/` (`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on
 Windows and `~/.hermes` elsewhere). No managed workstream
 (`ai-memory run hermes`) is claimed.
 
+#### Containerized Hermes (Docker Compose)
+
+Because Hermes executes each configured hook command directly inside its own
+process namespace (`shlex.split`, no shell), the `ai-memory` CLI binary must be
+present **inside the Hermes container** both when generating the snippet and on
+every runtime `/hook` call. The cleanest way is a multi-stage `COPY` in your
+Hermes image (or an init container populating a shared `/opt/ai-memory/bin`
+volume):
+
+```dockerfile
+# Hermes Dockerfile
+FROM ghcr.io/nousresearch/hermes-agent:latest
+COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
+```
+
+Point the Hermes service at the `ai-memory` service over the Compose network,
+allow the `ai-memory` service hostname through `AI_MEMORY_ALLOWED_HOSTS`, and
+persist both `~/.hermes` (so `config.yaml`, `shell-hooks-allowlist.json`, any
+`~/.hermes/hooks/` state, and `skills/` survive container recreation) and a
+client-side `AI_MEMORY_DATA_DIR` for the local hook spool:
+
+```yaml
+services:
+  ai-memory:
+    image: akitaonrails/ai-memory:latest
+    environment:
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_ALLOWED_HOSTS: "localhost,127.0.0.1,::1,host.docker.internal,ai-memory"
+    volumes:
+      - ai-memory-data:/data
+
+  hermes:
+    build: ./hermes
+    depends_on:
+      - ai-memory
+    environment:
+      AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_DATA_DIR: "/var/lib/ai-memory-client"
+    volumes:
+      - hermes-home:/root/.hermes
+      - hermes-spool:/var/lib/ai-memory-client
+      - ./my-repo:/workspace
+
+volumes:
+  ai-memory-data:
+  hermes-home:
+  hermes-spool:
+```
+
+Run `install-hooks`, `install-mcp`, and `install-skills` from inside the Hermes
+container so the generated commands record `/usr/local/bin/ai-memory` and
+`http://ai-memory:49374`, paste the printed `hooks:` and `mcp_servers:` blocks
+into `/root/.hermes/config.yaml`, and approve the hooks once (`hermes
+--accept-hooks chat` or `HERMES_ACCEPT_HOOKS=1`).
+
+**Remote-server scope and `ignore_paths` trade-offs in containers:**
+
+- **Explicit project scope:** Generic container mountpoints such as `/workspace`
+  or `/app` look identical across containers. Commit or mount an explicit
+  `.ai-memory.toml` (`workspace` + `project`) at the root of each mounted
+  checkout (or in `<Hermes home>/profiles/<name>/.ai-memory.toml` per gateway
+  profile) so checkouts without a git remote — or distinct repos mounted at
+  `/workspace` in separate containers — never collapse into a single
+  `workspace` project.
+- **Path filtering (`ignore_paths`):** `[capture] ignore_paths` in
+  `.ai-memory.toml` is enforced by the native `ai-memory hook` client inside
+  the Hermes container against the paths Hermes passes to its tools; the remote
+  `ai-memory` server container cannot inspect the Hermes container's
+  filesystem. Keep `[capture] ignore_paths` in the `.ai-memory.toml` mounted
+  inside the Hermes workspace (using repo-relative globs when the same checkout
+  is also opened on the host, and mirroring any home-relative exclusions in the
+  Hermes container's marker as well as on any host/server-side checkouts).
+
 ### OpenCode
 
 ```bash
@@ -3569,6 +3643,42 @@ from those you've enabled. To pin a specific model instead, use an id from
 [Standard Compute docs](https://docs.standardcompute.com) for details. This
 example configures the LLM only; configure embeddings separately.
 
+[LLMTR](https://llmtr.com) is a prepaid OpenAI-compatible LLM gateway and also
+uses the existing `openai-compat` provider. Create a key at
+https://llmtr.com/dashboard/keys and pass it through the generic compatibility
+credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
+-e LLM_API_KEY="$LLMTR_API_KEY"
+```
+
+Model ids use the `vendor/model` format, e.g. `qwen/qwen3.8-flash` or
+`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` is public and
+lists the current ids. Some models in that listing only support the Responses
+API, so pick one whose `supported_endpoints` includes `/v1/chat/completions`.
+This example configures the LLM only; configure embeddings separately.
+
+[Morse](https://trymorse.ai/inference) is an OpenAI-compatible LLM gateway and
+also uses the existing `openai-compat` provider. Create a key at
+https://console.trymorse.ai and pass it through the generic compatibility
+credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
+-e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
+-e LLM_API_KEY="$MORSE_API_KEY"
+```
+
+Model ids use the `vendor/model` format, e.g. `z-ai/glm-5.3` or
+`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` is public and
+lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
+for details. This example configures the LLM only; configure embeddings
+separately.
+
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
 ```bash
@@ -4104,7 +4214,8 @@ home-directory labels can prevent the helper container from reaching agent
 config even when its UID and GID match the host user. The wrapper checks both
 the host enforcement mode and the engine's advertised security options. For the
 short-lived helper commands that touch host files (`install-*`, `setup-agent`,
-`uninstall`, `backup`, `restore`, `bootstrap`, and `doctor`), it adds
+`uninstall`, `backup`, `restore`, `backup-agents`, `restore-agents`,
+`bootstrap`, and `doctor`), it adds
 `--security-opt label=disable`; thin-client commands remain confined when they
 use the named data volume and implicit configuration. An explicit `--config` path or a valid
 host-backed `AI_MEMORY_DATA_DIR` also activates the host-file treatment. This

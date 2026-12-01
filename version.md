@@ -1,7 +1,7 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.17`
-**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `78370da51` (`v3.6.1`)
+**Current version:** `0.3.18`
+**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `f6fec5afa` (`v3.6.6`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
 that reads a version here takes the first one it finds. Pointing that at the
@@ -30,6 +30,30 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.18 - sync the fork with upstream v3.6.6
+
+Merged upstream `main` at `f6fec5afa`, the `v3.6.6` release commit. Since
+`v3.6.1` that is 226 commits and five releases, `v3.6.2` (25/11/2026) to
+`v3.6.6` (01/12). It merged clean, with no upstream commit rewritten and no
+force-push. The tree differs from `upstream/main` only in `version.md`,
+`docs/ci.md` and `docs/mem-shvia-org.md`.
+
+No migration was added: V115 is still the last one, so moving `mem.shvia.org`
+off `3.6.1` is an image swap, like the 3.6.0 to 3.6.1 step on 26/11. The range
+carries three advisories, read from the changelog only:
+
+- GHSA-m7mm-crc8-ffcq (`v3.6.5`): overlapping credential matches could leave a
+  fragment of a secret unredacted. This one reaches this server, for data
+  stored after the upgrade; nothing already stored is rewritten.
+- GHSA-qxwf-7hw8-qw28 (`v3.6.2`): custom `[sanitize].extra_patterns` could miss
+  a secret past the scrub window.
+- GHSA-v4vw-rf7v-cxgf (`v3.6.6`): trusted-proxy users could read other
+  operators' private profile scopes.
+
+`mem.shvia.org` still runs `3.6.1` when this is written. The upstream tag
+`v3.6.6` was fetched here and not pushed to this fork.
+[Server runbook](docs/mem-shvia-org.md)
 
 ## 0.3.17 - record the MacBook wiring to the memory server
 
