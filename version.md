@@ -1,7 +1,7 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.20`
-**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `e1ddfb344` (`v3.7.0`)
+**Current version:** `0.3.21`
+**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `4aa694af1` (`v3.7.1`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
 that reads a version here takes the first one it finds. Pointing that at the
@@ -30,6 +30,53 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.21 - sync the fork with upstream v3.7.1
+
+Merged the upstream tag `v3.7.1` at `4aa694af1`, a fix release 19 commits
+after `v3.7.0`. It merged clean, with no upstream commit rewritten and no
+force-push. The tree differs from `v3.7.1` only in `version.md`, `docs/ci.md`
+and `docs/mem-shvia-org.md`.
+
+The fixes that reach this server:
+
+- Search-hit, pinned and recent page descriptors no longer read fenced code
+  as prose.
+- `memory_read_page` and `memory_patch_page` no longer treat lines inside an
+  HTML comment as headings.
+- The local reranker stops scoring once its request is canceled or times
+  out.
+- `restore` checks the API-key pepper from the explicit `--config` before it
+  replaces data.
+
+The rest are client-side: the PowerShell wrapper, Pi, wikisync, the profile
+digest wording and the air-gapped guide. The image keeps the same entrypoint,
+command and healthcheck, and no default changed.
+
+One migration comes with it. V118 adds the partial index
+`idx_sessions_summary_backfill_ended` on `sessions`, so a resumed
+`backfill-session-summaries` seeks straight to its cursor. A local Docker
+rehearsal applied it within milliseconds. It also confirmed that `3.7.0`
+refuses a V118 store ("memory database schema is newer than this ai-memory
+build"). The production upgrade therefore repeats the `3.7.0` method. It takes
+a reflink copy of the stopped V117 store and a verified cold archive before
+`3.7.1` starts, and it puts that copy back if `3.7.1` does not reach health.
+The rehearsal ran four cases, and each ended as designed:
+
+- 3.7.1 failing after the migration, which put the V117 store back and
+  brought 3.7.0 up healthy;
+- the normal path, ending in `DONE` on V118;
+- a rerun, which stopped at the preflight without changes;
+- 3.7.0 on the migrated store, which it refused.
+
+The operator's command now creates `run.log` before `systemd-run`, so `tail`
+no longer fails on a missing file. It follows with `tail --pid`, so it ends on
+its own when the script exits.
+
+Upstream `main` is 60 commits past the tag and unreleased. That includes four
+fixes from our pull requests (#2660, #2661, #2662 and #2664). Production takes
+them with the next upstream release, since it runs only published images. No
+fork tag was pushed; that waits for the owner.
 
 ## 0.3.20 - record the production v3.7.0 upgrade
 
