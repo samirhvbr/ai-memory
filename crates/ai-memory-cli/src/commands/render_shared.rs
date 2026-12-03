@@ -1932,6 +1932,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     build_antigravity_payload_for_platform(
@@ -1942,6 +1943,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
         "antigravity-cli",
         data_dir,
         project_strategy,
+        capture_assistant,
         absolute_paths,
     )
 }
@@ -1955,6 +1957,7 @@ fn build_antigravity_payload_for_platform(
     agent: &str,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     let mut group = serde_json::Map::new();
@@ -1989,6 +1992,7 @@ fn build_antigravity_payload_for_platform(
             server_url,
             auth_token,
             HookCommandContext::new(platform, agent, data_dir, project_strategy)
+                .with_capture_assistant(capture_assistant && *event == "Stop")
                 .with_absolute_paths(absolute_paths),
             HookShape::Flat,
         ));
@@ -1996,6 +2000,52 @@ fn build_antigravity_payload_for_platform(
     }
 
     json!({ "ai-memory": group })
+}
+
+/// Build the Antigravity CLI `statusLine.command` string that observes
+/// measured session token usage and optionally chains a pre-existing user
+/// `statusLine` command (base64-encoded so quoting and round-trip restore
+/// stay exact across shells).
+pub(crate) fn build_antigravity_statusline_command(
+    data_dir: &Path,
+    absolute_paths: bool,
+    chain_command: Option<&str>,
+) -> String {
+    let exe = if absolute_paths {
+        embedded_exe_from(std::env::current_exe().ok())
+    } else {
+        PathBuf::from(FALLBACK_HOOK_EXE)
+    };
+    // The status line uses cmd /c on Windows, like the lifecycle hooks.
+    // https://antigravity.google/docs/cli/statusline/#configuration
+    let quote = if cfg!(windows) {
+        NativeQuote::WindowsBare
+    } else {
+        NativeQuote::Posix
+    };
+    antigravity_statusline_command_with_exe(&exe, data_dir, chain_command, quote)
+}
+
+fn antigravity_statusline_command_with_exe(
+    exe: &Path,
+    data_dir: &Path,
+    chain_command: Option<&str>,
+    quote: NativeQuote,
+) -> String {
+    use base64::Engine as _;
+    let exe = exe.to_string_lossy();
+    let exe = strip_windows_verbatim_prefix(&exe);
+    let mut cmd = format!(
+        "{}{} hook --event statusline --agent antigravity-cli",
+        quote.path(&exe),
+        native_data_dir_arg(Some(data_dir), quote),
+    );
+    if let Some(chain) = chain_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(chain);
+        cmd.push_str(" --chain-command-b64 ");
+        cmd.push_str(&quote.field(&encoded));
+    }
+    cmd
 }
 
 /// Build a hook payload for `profile`. The output is always
@@ -2595,31 +2645,68 @@ fn strip_deleted_suffix(exe: PathBuf) -> PathBuf {
 /// embedded through the app's `current` junction when it exists: `scoop
 /// update` installs the next version beside it and `scoop cleanup` deletes
 /// the old one, while `current` follows the active version.
+///
+/// Likewise, a binary inside a Homebrew keg (`<prefix>/Cellar/<formula>/<ver>/…`,
+/// such as `libexec/ai-memory` reached through Homebrew's `bin/ai-memory` exec
+/// wrapper) is embedded through `<prefix>/opt/<formula>/…` (or `<prefix>/…`)
+/// when that link resolves back to the running keg (#2591).
 fn embedded_exe_from(raw: Option<PathBuf>) -> PathBuf {
-    embedded_exe_with(raw, Path::is_file)
+    embedded_exe_with_canonicalize(raw, Path::is_file, |path| std::fs::canonicalize(path).ok())
 }
 
 /// [`embedded_exe_from`] with the existence probe injected, so the store-path
 /// fallback is testable on hosts without a `/nix/store`.
+#[cfg(test)]
 fn embedded_exe_with(raw: Option<PathBuf>, is_file: impl Fn(&Path) -> bool) -> PathBuf {
+    embedded_exe_with_canonicalize(raw, &is_file, |path| {
+        is_file(path).then(|| path.to_path_buf())
+    })
+}
+
+fn embedded_exe_with_canonicalize(
+    raw: Option<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+) -> PathBuf {
     let Some(exe) = raw else {
         return PathBuf::from(FALLBACK_HOOK_EXE);
     };
     if is_nix_store_path(&exe) {
         return PathBuf::from(FALLBACK_HOOK_EXE);
     }
-    if let Some(current) = crate::install_layout::scoop_current_links(&exe)
+    let (candidate, had_deleted_suffix) = if is_file(&exe) {
+        (exe, false)
+    } else {
+        let stripped = strip_deleted_suffix(exe.clone());
+        let stripped_changed = stripped != exe;
+        (stripped, stripped_changed)
+    };
+    if let Some(current) = crate::install_layout::scoop_current_links(&candidate)
         .into_iter()
         .find(|link| is_file(link))
     {
         return current;
     }
-    if is_file(&exe) {
-        return exe;
+    let homebrew_candidates = crate::install_layout::homebrew_links(&candidate);
+    if !homebrew_candidates.is_empty() {
+        if is_file(&candidate) {
+            let resolved_candidate = canonicalize(&candidate);
+            if let Some(stable) = homebrew_candidates.into_iter().find(|link| {
+                is_file(link)
+                    && resolved_candidate
+                        .as_ref()
+                        .is_some_and(|expected| canonicalize(link).as_ref() == Some(expected))
+            }) {
+                return stable;
+            }
+        } else if had_deleted_suffix
+            && let Some(stable) = homebrew_candidates.into_iter().find(|link| is_file(link))
+        {
+            return stable;
+        }
     }
-    let stripped = strip_deleted_suffix(exe);
-    if is_file(&stripped) {
-        stripped
+    if is_file(&candidate) {
+        candidate
     } else {
         PathBuf::from(FALLBACK_HOOK_EXE)
     }
@@ -4250,6 +4337,114 @@ spoolFailedHook("http://127.0.0.1:1/hook?event=stop", { e: "acl" });
     }
 
     #[test]
+    fn hook_rendered_from_a_homebrew_cellar_keg_uses_the_opt_link() {
+        for prefix in [
+            "/opt/homebrew",
+            "/usr/local",
+            "/home/linuxbrew/.linuxbrew",
+            "/srv/custom-homebrew",
+        ] {
+            let active_keg =
+                PathBuf::from(format!("{prefix}/Cellar/ai-memory/3.6.7/libexec/ai-memory"));
+            let opt_link = PathBuf::from(format!("{prefix}/opt/ai-memory/libexec/ai-memory"));
+            let prefix_link = PathBuf::from(format!("{prefix}/libexec/ai-memory"));
+
+            // Active keg resolves through opt/<formula>/... without canonicalizing
+            // the returned symlink back into Cellar.
+            let resolved = embedded_exe_with_canonicalize(
+                Some(active_keg.clone()),
+                |p| p == active_keg || p == opt_link,
+                |p| {
+                    if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(resolved, opt_link, "prefix={prefix}");
+
+            // When opt/<formula> is absent, falls back to <prefix>/<rest> if linked.
+            let fallback_prefix = embedded_exe_with_canonicalize(
+                Some(active_keg.clone()),
+                |p| p == active_keg || p == prefix_link,
+                |p| {
+                    if p == active_keg || p == prefix_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(fallback_prefix, prefix_link, "prefix={prefix}");
+
+            // Unlinked secondary keg control: when opt/ai-memory points to 3.6.7,
+            // invoking Cellar/ai-memory/3.6.1/... directly must NOT redirect to 3.6.7.
+            let secondary_keg =
+                PathBuf::from(format!("{prefix}/Cellar/ai-memory/3.6.1/libexec/ai-memory"));
+            let secondary_resolved = embedded_exe_with_canonicalize(
+                Some(secondary_keg.clone()),
+                |p| p == secondary_keg || p == active_keg || p == opt_link,
+                |p| {
+                    if p == secondary_keg {
+                        Some(secondary_keg.clone())
+                    } else if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(secondary_resolved, secondary_keg, "prefix={prefix}");
+
+            // "(deleted)" upgrade fallback: old keg was unlinked while running,
+            // so the running process accepts the active opt/ai-memory link.
+            let deleted_old = PathBuf::from(format!("{} (deleted)", secondary_keg.display()));
+            let upgraded = embedded_exe_with_canonicalize(
+                Some(deleted_old),
+                |p| p == active_keg || p == opt_link,
+                |p| {
+                    if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(upgraded, opt_link, "prefix={prefix}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_exe_from_resolves_real_homebrew_opt_symlink_without_canonicalizing_to_cellar() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let prefix = fs::canonicalize(root.path()).unwrap().join("opt/homebrew");
+        let active_dir = prefix.join("Cellar/ai-memory/3.6.7/libexec");
+        let secondary_dir = prefix.join("Cellar/ai-memory/3.6.1/libexec");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&secondary_dir).unwrap();
+        let active_exe = active_dir.join("ai-memory");
+        let secondary_exe = secondary_dir.join("ai-memory");
+        fs::write(&active_exe, b"3.6.7").unwrap();
+        fs::write(&secondary_exe, b"3.6.1").unwrap();
+        fs::create_dir_all(prefix.join("opt")).unwrap();
+        symlink("../Cellar/ai-memory/3.6.7", prefix.join("opt/ai-memory")).unwrap();
+
+        let expected_opt = prefix.join("opt/ai-memory/libexec/ai-memory");
+        assert_eq!(embedded_exe_from(Some(active_exe)), expected_opt);
+        assert_eq!(
+            embedded_exe_from(Some(secondary_exe.clone())),
+            secondary_exe
+        );
+
+        fs::remove_file(&secondary_exe).unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", secondary_exe.display()));
+        assert_eq!(embedded_exe_from(Some(deleted)), expected_opt);
+    }
+
+    #[test]
     fn hook_embedded_exe_path_names_an_existing_file_without_marker() {
         let exe = hook_embedded_exe_path();
         // A test binary built inside a Nix sandbox runs from the store, where
@@ -5721,6 +5916,7 @@ if (inheritOnly) {
             None,
             None,
             false,
+            false,
         );
         assert!(
             antigravity
@@ -5745,6 +5941,7 @@ if (inheritOnly) {
             "antigravity-cli",
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
+            false,
             false,
         );
         let cmd = ag
@@ -5778,6 +5975,7 @@ if (inheritOnly) {
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
             false,
+            false,
         );
         let other_cmd = other
             .pointer("/ai-memory/PreInvocation/0/command")
@@ -5790,6 +5988,34 @@ if (inheritOnly) {
         assert!(
             !other_cmd.contains("^ "),
             "quoted agents must not caret-escape spaces: {other_cmd}"
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_command_uses_the_native_shell() {
+        let windows = antigravity_statusline_command_with_exe(
+            Path::new(r"C:\Users\Example\bin\ai-memory.exe"),
+            Path::new(r"C:\Users\Example\AppData\Local\ai-memory"),
+            Some("echo ok"),
+            NativeQuote::WindowsBare,
+        );
+        assert_eq!(
+            windows,
+            concat!(
+                r"C:\Users\Example\bin\ai-memory.exe --data-dir C:\Users\Example\AppData\Local\ai-memory",
+                " hook --event statusline --agent antigravity-cli --chain-command-b64 ZWNobyBvaw==",
+            )
+        );
+
+        let posix = antigravity_statusline_command_with_exe(
+            Path::new("/tmp/ai memory/bin/ai-memory"),
+            Path::new("/tmp/memory data"),
+            None,
+            NativeQuote::Posix,
+        );
+        assert_eq!(
+            posix,
+            "'/tmp/ai memory/bin/ai-memory' --data-dir '/tmp/memory data' hook --event statusline --agent antigravity-cli"
         );
     }
 
@@ -5935,6 +6161,7 @@ if (inheritOnly) {
             Some(Path::new(r"C:\Users\Felipe Leite\AppData\Local\ai-memory")),
             Some("repo root"),
             false,
+            false,
         );
         let cmd = ag
             .pointer("/ai-memory/PreToolUse/0/hooks/0/command")
@@ -5962,6 +6189,7 @@ if (inheritOnly) {
                 agent,
                 Some(Path::new(r"C:\Users\Felipe Leite\AppData")),
                 None,
+                false,
                 false,
             );
             let other_cmd = other
@@ -6193,6 +6421,7 @@ if (inheritOnly) {
             None,
             Some("repo-root"),
             false,
+            false,
         );
 
         for pointer in [
@@ -6305,6 +6534,7 @@ $payload = [Console]::In.ReadToEnd()
             None,
             None,
             false,
+            false,
         );
 
         // Top-level key is the named group "ai-memory", not "hooks"
@@ -6406,6 +6636,7 @@ $payload = [Console]::In.ReadToEnd()
             "antigravity-cli",
             None,
             None,
+            false,
             false,
         );
         for (event, token) in [
@@ -7033,6 +7264,7 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                    false,
                     false,
                 ))
             }),

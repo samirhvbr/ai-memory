@@ -1,7 +1,7 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.18`
-**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `f6fec5afa` (`v3.6.6`)
+**Current version:** `0.3.19`
+**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `e1ddfb344` (`v3.7.0`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
 that reads a version here takes the first one it finds. Pointing that at the
@@ -30,6 +30,46 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.19 - sync the fork with upstream v3.7.0
+
+Merged upstream `main` at `e1ddfb344`, the `v3.7.0` release commit. Since
+`v3.6.6` that is 252 commits and two releases: `v3.6.7` (01/12/2026) and
+`v3.7.0` (02/12). It merged clean, with no upstream commit rewritten and no
+force-push. The tree differs from `upstream/main` only in `version.md`,
+`docs/ci.md` and `docs/mem-shvia-org.md`.
+
+This release adds two migrations, so `mem.shvia.org` moves to schema V117:
+
+- V116 creates the empty `consolidation_chunk_progress` table. Only the opt-in
+  map-reduce consolidation uses it (`[consolidation] chunk_input_tokens`, off
+  by default).
+- V117 adds an index on `session_consolidation_jobs`.
+
+A local Docker rehearsal on a fresh V115 store applied both in under 0.1 s.
+After that, `3.6.1` refused the V117 store with "memory database schema is
+newer than this ai-memory build". Going back from `3.7.0` therefore means
+putting the V115 file back, not only the old image. The production script keeps
+a reflink copy of the stopped V115 store for that purpose.
+
+Other changes reach this server with default settings:
+
+- The image's own healthcheck runs `ai-memory healthcheck` instead of
+  `ai-memory status`.
+- Full-text and hybrid ranking weight `tool_result` pages by 0.85
+  (`[retrieval] tool_result_weight`).
+- A `memory_write_page` call without `session_id` can no longer raise a page's
+  `trust_class`.
+- A boot warning names the schema jump when no pre-migration package exists.
+
+Everything else in the range is opt-in. No new advisory was published for the
+range. The three published on 03/12 are the ones fixed in `v3.6.2`–`v3.6.6`
+(see `0.3.18`).
+
+`mem.shvia.org` still runs `3.6.1` when this is written. The `3.6.6` step
+prepared on 01/12 was never run, and this release replaces it. The upstream tags
+`v3.6.6`, `v3.6.7` and `v3.7.0` were fetched here and not pushed to this fork.
+[Server runbook](docs/mem-shvia-org.md)
 
 ## 0.3.18 - sync the fork with upstream v3.6.6
 
