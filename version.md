@@ -1,6 +1,6 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.19`
+**Current version:** `0.3.20`
 **Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `e1ddfb344` (`v3.7.0`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
@@ -30,6 +30,18 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.20 - record the production v3.7.0 upgrade
+
+`mem.shvia.org` moved from `3.6.1` to `3.7.0` on 3 December 2026, from 19:51
+to 19:56 UTC. The service was down for 267 s, and V116 and V117 ran within
+milliseconds. It passed the health, authentication, search, MCP, hook and
+dashboard checks.
+
+Because `3.6.1` refuses a V117 store, the rollback path is a reflink copy of
+the stopped V115 store, kept next to a verified cold archive. The runbook
+records both, together with the steps to put them back.
+[Server runbook](docs/mem-shvia-org.md)
 
 ## 0.3.19 - sync the fork with upstream v3.7.0
 

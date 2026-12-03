@@ -1,10 +1,10 @@
 # mem.shvia.org — the memory server
 
-> **Status:** `ACTIVE` · Production runs the published `3.6.1` Docker image
-> on schema V115. The service and panel checks passed on 26 November 2026 at
-> 12:04 UTC. The release uses the upstream tag at `78370da51`.
-> [Upstream release](https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.1) ·
-> [Fork release](https://github.com/samirhvbr/ai-memory/releases/tag/v3.6.1)
+> **Status:** `ACTIVE` · Production runs the published `3.7.0` Docker image
+> on schema V117. The service and panel checks passed on 3 December 2026 at
+> about 20:00 UTC. The release uses the upstream tag at `e1ddfb344`.
+> [Upstream release](https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.0)
+> · no fork release yet for `v3.7.0`
 
 | | |
 |---|---|
@@ -12,13 +12,57 @@
 | Access | `ssh samir@100.64.100.125`, then `sudo` |
 | Public address | `https://mem.shvia.org`, an Apache vhost on the same machine proxying to `http://127.0.0.1:49374/` |
 | Deploy | `docker compose` in `/srv/ai-memory`. `docker-compose.yml` holds the bearer token (mode 600); `./data` is bind-mounted at `/data` |
-| Image | `akitaonrails/ai-memory:3.6.1`, pinned to `sha256:f9b788646841c5f15dd9c1c27d4b04f68ef02dab3cacc4e8baf9b60939491443` |
-| Data | The V115 SQLite database is about 55.4 GB. `/srv` is 344.5 GiB with about 225.8 GB free after the cutover. `vgsys00` has 78 GiB of unallocated space. |
+| Image | `akitaonrails/ai-memory:3.7.0`, pinned to `sha256:4ef5995c047af523114ad6f661448b241aa17a6c8260453f48a2ba3334a330d7` |
+| Data | The SQLite database is on schema V117 and was about 55.4 GB at V115. `/srv` is 344.5 GiB with about 225.8 GB free after the cutover. `vgsys00` has 78 GiB of unallocated space. |
 
 **Not** `shvia-site` (`100.64.100.242`, the app server), and **not** `170.233.231.20`
 (the public IP, which appears in `AI_MEMORY_ALLOWED_HOSTS` and was once read as the
 address). `deploy/ai-memory-servidor.md` in shvia-web still names `shvia-site` and
 `2.0.0`.
+
+## Production upgrade to 3.7.0, 3 December 2026 UTC
+
+- 3.7.0 adds two migrations. V116 creates an empty
+  `consolidation_chunk_progress` table, and V117 indexes
+  `session_consolidation_jobs`. 3.6.1 refuses a V117 store with "memory
+  database schema is newer than this ai-memory build", which a local Docker
+  rehearsal confirmed. A rollback therefore needs the V115 file as well as the
+  old image.
+- `upgrade-3.7.0.sh` ran on `webs` as the `systemd-run` unit
+  `aimem-upgrade-370`, starting at 19:51:29 UTC. It stopped 3.6.1 and checked
+  that the WAL was empty. It then took a reflink copy of the stopped V115
+  store into `upgrade-3.7.0/rollback-v115/` and wrote a cold archive of
+  `data/` and the Compose file. The archive,
+  `backup-3.6.1-20261203T195129Z-pre-v3.7.0.tar.zst` (1,376,920,192 bytes),
+  passed a full read and has a SHA-256 sidecar.
+- 3.7.0 applied V116 and V117 within milliseconds and reached health 7 s after
+  start. The service was down for 267 s in all. The log since start had no
+  `ERROR` lines. It printed the expected boot notice that no pre-migration
+  package existed.
+- Checks from the workstation after the switch all passed:
+  - MCP `initialize` reports 3.7.0.
+  - `/api/v1/workspaces` answers 401 without the token and 200 with it,
+    listing 3 workspaces.
+  - MCP search works.
+  - Hook events queued on the workstation during the stop were delivered.
+- The `samirhv.com.br` AI-MEMORY dashboard counts were at or above those of
+  1 December, 22:05 UTC: 1,323,747 observations, 505 pages, 3,387 sessions,
+  197 projects and 266 open handoffs. Embeddings were the exception, going
+  from 6,278 to 6,215 over the two days. That drop has not been traced.
+- To roll back to 3.6.1, which drops everything 3.7.0 wrote:
+  1. Stop the service.
+  2. Move `data/db/memory.sqlite*` aside.
+  3. Run `cp -a --reflink=always upgrade-3.7.0/rollback-v115/memory.sqlite data/db/memory.sqlite`.
+  4. Restore `upgrade-3.7.0/docker-compose.yml.3.6.1` and start the service.
+
+  The reflink copy shares blocks with the live store, and it grows as 3.7.0
+  rewrites pages. Remove it once 3.7.0 has run stably.
+- Following the run has three catches:
+  - `tail -f run.log` right after `systemd-run` can fail with "no such file"
+    before systemd creates the log.
+  - `--collect` removes the unit when it exits, so `systemctl status` then
+    reports it as not found.
+  - Only root can read `run.log`.
 
 ## Production patch upgrade, 26 November 2026 UTC
 
