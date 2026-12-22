@@ -138,6 +138,12 @@ export AI_MEMORY_LLM_PROVIDER=vertex
 ai-memory llm-test --provider vertex --model gemini-3.5-flash --prompt "Reply with OK"
 ```
 
+The container wrappers forward these four variables to the CLI helper. Keep
+credential files under your home directory so the helper can read them through
+its existing mount. On Windows, set `$env:CLOUDSDK_CONFIG = "$env:APPDATA\gcloud"`
+to use your host's `gcloud` login. The PowerShell wrapper maps paths under your
+home directory to `/host-home`. Configure the server container separately.
+
 Codex credential storage mode `file` is supported. `auto` works only when its
 effective credential is present in `auth.json`; keyring-only and ephemeral
 credentials are not read and produce an actionable missing-auth-file error.

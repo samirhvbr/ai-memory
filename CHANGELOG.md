@@ -16,6 +16,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
   for every transcript. (#3107)
+- Fixed the Docker and Podman wrappers dropping the host's Vertex AI project,
+  region and credential paths. The PowerShell wrapper now maps paths under
+  the user's home directory to `/host-home` in the helper container. (#3122)
 - Fixed a panic in `ai-memory doctor`, `ai-memory run` and `ai-memory show`
   when an agent updated a transcript or project folder while the command was
   sorting them. Each scan now reads every timestamp once, so an active writer

@@ -38,6 +38,10 @@
 #                           commands
 #   CLAUDE_CODE_OAUTH_TOKEN fallback Claude subscription token forwarded
 #                           likewise
+#   GOOGLE_CLOUD_PROJECT    Vertex AI project
+#   GOOGLE_CLOUD_LOCATION   Vertex AI region
+#   GOOGLE_APPLICATION_CREDENTIALS  Vertex AI credentials file under $HOME
+#   CLOUDSDK_CONFIG         gcloud config directory under $HOME
 #   AI_MEMORY_NO_TTY=1      force non-interactive even on a real tty
 #   AI_MEMORY_NO_VERSION_CHECK=1  skip the once-per-day update check
 #   AI_MEMORY_NATIVE_BIN    native binary used for host commands and hooks (optional)
@@ -938,6 +942,10 @@ for var in \
   OPENAI_API_KEY \
   GEMINI_API_KEY \
   GOOGLE_API_KEY \
+  GOOGLE_APPLICATION_CREDENTIALS \
+  GOOGLE_CLOUD_PROJECT \
+  GOOGLE_CLOUD_LOCATION \
+  CLOUDSDK_CONFIG \
   COPILOT_GITHUB_TOKEN \
   GITHUB_COPILOT_API_TOKEN \
   COPILOT_API_URL \

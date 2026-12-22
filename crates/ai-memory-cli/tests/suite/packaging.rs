@@ -996,6 +996,10 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUDSDK_CONFIG",
     "VOYAGE_API_KEY",
     "COPILOT_GITHUB_TOKEN",
     "GITHUB_COPILOT_API_TOKEN",
@@ -1086,6 +1090,8 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "PI_CODING_AGENT_DIR",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
     ];
     let expected_name_only_relocation_vars = [
         "HERMES_DATA_DIR_SUFFIX",
@@ -1109,6 +1115,8 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
         "PI_CONFIG_DIR",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
     ];
 
     let posix = read_repo("bin/ai-memory");
@@ -2802,6 +2810,10 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("PI_CONFIG_DIR")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env_remove("GOOGLE_CLOUD_PROJECT")
+        .env_remove("GOOGLE_CLOUD_LOCATION")
+        .env_remove("CLOUDSDK_CONFIG")
         .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
@@ -5240,6 +5252,29 @@ mod slow {
 
     #[cfg(unix)]
     #[test]
+    fn posix_wrapper_forwards_vertex_settings_by_name() {
+        let settings = [
+            (
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "/home/alice/vertex key.json",
+            ),
+            ("GOOGLE_CLOUD_PROJECT", "example-project"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+            ("CLOUDSDK_CONFIG", "/home/alice/gcloud"),
+        ];
+        let command = ["llm-test", "--provider", "vertex"];
+        let args =
+            run_wrapper_with_fake_docker_and_forwarded_env(&command, "[name=seccomp]", &settings);
+        let unset = run_wrapper_with_fake_docker_and_forwarded_env(&command, "[name=seccomp]", &[]);
+        for (name, value) in settings {
+            assert!(args.contains(&format!("-e\n{name}\n")), "missing {name}");
+            assert!(!args.contains(value), "must pass {name} by name");
+            assert!(!unset.contains(name), "must omit unset {name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn posix_wrapper_forwards_subscription_oauth_tokens_without_putting_values_in_argv() {
         let tokens = [
             ("ANTHROPIC_OAUTH_TOKEN", "oauth-canary-primary"),
@@ -5768,7 +5803,11 @@ mod slow {
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
-                .env_remove("PI_CONFIG_DIR");
+                .env_remove("PI_CONFIG_DIR")
+                .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+                .env_remove("GOOGLE_CLOUD_PROJECT")
+                .env_remove("GOOGLE_CLOUD_LOCATION")
+                .env_remove("CLOUDSDK_CONFIG");
             #[cfg(not(windows))]
             command.env("HOME", &resolved_home);
             for (name, value) in extra_env {
@@ -5784,7 +5823,16 @@ mod slow {
             std::fs::read_to_string(&docker_args).unwrap()
         };
 
+        let credentials = resolved_home_path.join("Vertex keys").join("adc.json");
+        let gcloud = resolved_home_path.join(".config").join("gcloud");
         let mapped_args = run_ps1(&[
+            (
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                credentials.to_str().unwrap(),
+            ),
+            ("CLOUDSDK_CONFIG", gcloud.to_str().unwrap()),
+            ("GOOGLE_CLOUD_PROJECT", "example-project"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
             ("PI_CODING_AGENT_DIR", &resolved_home),
@@ -5793,6 +5841,10 @@ mod slow {
             ("PI_CONFIG_DIR", ".omp-alt"),
             ("HERMES_DATA_DIR_SUFFIX", "-dev"),
         ]);
+        assert!(
+            mapped_args.contains("GOOGLE_APPLICATION_CREDENTIALS=/host-home/Vertex keys/adc.json")
+        );
+        assert!(mapped_args.contains("CLOUDSDK_CONFIG=/host-home/.config/gcloud"));
         assert!(
             mapped_args.contains("PRIME_AGENT_CODING_AGENT_DIR=/host-home/.prime-work"),
             "expected $HOME subpath mapped to /host-home/.prime-work; got {mapped_args}"
@@ -5810,6 +5862,8 @@ mod slow {
             "already-mapped /host-home/... path must be forwarded by name; got {mapped_args}"
         );
         for name_only in [
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
             "CODEX_HOME",
             "OMP_PROFILE",
             "PI_CONFIG_DIR",
@@ -5828,6 +5882,10 @@ mod slow {
 
         let unset_args = run_ps1(&[]);
         for name in [
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLOUDSDK_CONFIG",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
             "OMP_PROFILE",
