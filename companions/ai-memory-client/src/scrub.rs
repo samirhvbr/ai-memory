@@ -12,7 +12,20 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// Which release's rule table a scrub applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleSet {
+    Current,
+    /// The table 3.7.5 shipped. It misses credentials the current one redacts,
+    /// so its output is only ever hashed and compared, never stored or sent.
+    V3_7_5,
+}
+
 pub fn sanitize_external_text(input: &str) -> String {
+    sanitize_text_with(input, RuleSet::Current)
+}
+
+pub(crate) fn sanitize_text_with(input: &str, rules: RuleSet) -> String {
     let mut offset = 0;
     let mut out = String::with_capacity(input.len());
     while let Some(ch) = input[offset..].chars().next() {
@@ -54,7 +67,10 @@ pub fn sanitize_external_text(input: &str) -> String {
     // spans before rewriting once so an inner match never splits an outer
     // credential or bearer token.
     let mut tier2_spans = Vec::new();
-    for rule in credential_patterns() {
+    for rule in credential_patterns()
+        .iter()
+        .filter(|rule| rules == RuleSet::Current || !rule.added_after_3_7_5)
+    {
         let spans = collect_rule_spans(&out, shadows.as_ref(), &rule.rule);
         tier2_spans.extend(
             spans
@@ -69,8 +85,12 @@ pub fn sanitize_external_text(input: &str) -> String {
     }
 
     // Tier 3 — Generic key/value rule: run after Tier 2 so already-redacted
-    // markers are preserved and remaining opaque values are redacted.
-    let kv_spans = collect_key_value_spans(&out, shadows.as_ref(), key_value_pattern());
+    // markers are preserved and remaining opaque values are redacted. Its
+    // names cover the server's `auth_header`, bare `token` and `env_secret`
+    // rules. An env-style name ending in `_KEY` must be uppercase: the relay
+    // and importer run this scrub over their own request URLs, whose
+    // `ingest_key=<sha256>` idempotency hash is not a secret.
+    let kv_spans = collect_key_value_spans(&out, shadows.as_ref(), key_value_pattern(rules));
     if !kv_spans.is_empty() {
         out = replace_spans(&out, kv_spans, "[REDACTED]");
     }
@@ -273,8 +293,16 @@ fn key_value_spans_on_view(
     regex
         .captures_iter(view)
         .filter_map(|captures| {
-            let value = captures.get(3)?;
-            if value.as_str().chars().count() < 6
+            let value = captures.name("value")?;
+            // An auth-word name takes the server's 8-character floor, so a
+            // short literal such as `Access-Control-Allow-Credentials:
+            // include` is not lost before it reaches the server.
+            let floor = if captures.name("auth").is_some() {
+                8
+            } else {
+                6
+            };
+            if value.as_str().chars().count() < floor
                 || [
                     "[REDACTED]",
                     "[REDACTED CREDENTIAL]",
@@ -414,6 +442,7 @@ impl SpanRule {
 struct CredentialRule {
     rule: SpanRule,
     is_credential: bool,
+    added_after_3_7_5: bool,
 }
 
 fn private_key_patterns() -> &'static [SpanRule] {
@@ -442,6 +471,14 @@ fn credential_patterns() -> &'static [CredentialRule] {
             CredentialRule {
                 rule: SpanRule::new(r"(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,})"),
                 is_credential: true,
+                added_after_3_7_5: false,
+            },
+            // Short-term Amazon Bedrock API keys: `bedrock-api-key-` and a
+            // base64 presigned URL.
+            CredentialRule {
+                rule: SpanRule::new(r"bedrock-api-key-[A-Za-z0-9+/=]{32,}(?:&Version=[0-9]+)?"),
+                is_credential: true,
+                added_after_3_7_5: true,
             },
             // GitLab documented token prefixes (excluding `glimt-` so word
             // slugs such as `bodo-glimt-…` survive), including GitLab 17.4+
@@ -451,16 +488,19 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"gl(?:pat|dt|rtr?|cbt|ptt|ft|agent|wt|oas|soat|ffct)-[0-9A-Za-z_\-]{20,}(?:\.[0-9A-Za-z_\-]+)*",
                 ),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             // npm (`npm_` + 36+ base62) and PyPI (`pypi-AgE` + 50+ base64url
             // macaroon) publish tokens.
             CredentialRule {
                 rule: SpanRule::new(r"npm_[A-Za-z0-9]{36,}"),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             CredentialRule {
                 rule: SpanRule::new(r"pypi-AgE[A-Za-z0-9_\-]{50,}"),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             // AWS access-key IDs, anchored like the server's `aws_key` rule:
             // a boundary or a percent-encoded byte before the exact 20-char
@@ -472,6 +512,7 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"(?:\b|%[0-9A-Fa-f]{2})(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b",
                 ),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             // Vendor `sk-` keys, anchored like the server's `api_key` rule: a
             // letter right before the prefix means it ends a word (`task-…`),
@@ -482,6 +523,7 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>sk-[A-Za-z0-9_-]{16,})",
                 ),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             // ai-memory's own keys: native `aim_`, web-session `ams_`, and
             // external mcp-auth `amk_`. Left-unanchored, like the server's
@@ -492,6 +534,87 @@ fn credential_patterns() -> &'static [CredentialRule] {
             CredentialRule {
                 rule: SpanRule::new(r"(?:aim|ams|amk)_[A-Za-z0-9_-]{40,}"),
                 is_credential: true,
+                added_after_3_7_5: false,
+            },
+            // Stripe secret and restricted keys, anchored like the `sk-`
+            // rule so `task_live_…` stays intact.
+            CredentialRule {
+                rule: SpanRule::new(
+                    r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>(?:sk|rk)_live_[A-Za-z0-9_\-]{16,})",
+                ),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // Google / Gemini API keys (`AIza…` and the `AQ.Ab…` auth keys),
+            // Google OAuth refresh tokens and Meta Graph API tokens.
+            CredentialRule {
+                rule: SpanRule::new(r"AIza[A-Za-z0-9_\-]{30,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"AQ\.Ab[A-Za-z0-9_\-]{30,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"1//[0-9A-Za-z_\-]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"EAA[A-Za-z0-9]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // Telegram bot tokens, in the issued `AA…` shape and the
+            // length-anchored shape Telegram's docs publish.
+            CredentialRule {
+                rule: SpanRule::new(
+                    r"\b\d{6,10}:(?:AA[A-Za-z0-9_\-]{30,}|[A-Za-z0-9_\-]{34,35})\b",
+                ),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // GoHighLevel private integration tokens: `pit-` plus a UUID, so
+            // `pit-stop-…` prose survives.
+            CredentialRule {
+                rule: SpanRule::new(
+                    r"pit-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+                ),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // Slack bot, user, admin, refresh and app-level tokens.
+            CredentialRule {
+                rule: SpanRule::new(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"xapp-[A-Za-z0-9\-]{10,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // JWTs, and dotless base64 JSON objects such as Cloudflare tunnel
+            // tokens.
+            CredentialRule {
+                rule: SpanRule::new(
+                    r"eyJ[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}",
+                ),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"eyJ[A-Za-z0-9_\-+/]{40,}={0,2}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // URL-embedded credentials: `scheme://user:pass@host`.
+            CredentialRule {
+                rule: SpanRule::new(r"[a-zA-Z][a-zA-Z0-9+\-.]*://[^:/\s]+:[^@\s]+@[^\s]+"),
+                is_credential: true,
+                added_after_3_7_5: true,
             },
             // Bearer tokens: keep `Bearer ` outside `secret` so merged spans
             // emit `Bearer [REDACTED CREDENTIAL]` when overlapping a typed key
@@ -499,16 +622,26 @@ fn credential_patterns() -> &'static [CredentialRule] {
             CredentialRule {
                 rule: SpanRule::new(r"(?i)\bbearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"),
                 is_credential: false,
+                added_after_3_7_5: false,
             },
         ]
     })
 }
 
-fn key_value_pattern() -> &'static Regex {
+fn key_value_pattern(rules: RuleSet) -> &'static Regex {
+    if rules == RuleSet::V3_7_5 {
+        static RULE_V3_7_5: OnceLock<Regex> = OnceLock::new();
+        return RULE_V3_7_5.get_or_init(|| {
+            Regex::new(
+                r#"(?i)\b(secret_key_base|secret[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\b((?:\\*"|')?\s*(?:=>|[:=])\s*)(?P<value>\\*"[^"\\\r\n]{6,}\\*"|'[^'\r\n]{6,}'|(?:\[REDACTED(?: CREDENTIAL| PRIVATE KEY)?\]|[^\s,;])+)"#,
+            )
+            .unwrap()
+        });
+    }
     static RULE: OnceLock<Regex> = OnceLock::new();
     RULE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(secret_key_base|secret[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\b((?:\\*"|')?\s*(?:=>|[:=])\s*)(\\*"[^"\\\r\n]{6,}\\*"|'[^'\r\n]{6,}'|(?:\[REDACTED(?: CREDENTIAL| PRIVATE KEY)?\]|[^\s,;])+)"#,
+            r#"(?i)\b((?-i:[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|KEY_ID|PASSPHRASE|PEPPER|SALT))|[a-z][a-z0-9_]*_(?:token|secret|password|passwd|credentials?)|secret_key_base|secret[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|(?P<auth>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))))\b((?:\\*"|')?\s*(?:=>|[:=])\s*(?:(?:basic|bearer|digest|token|apikey)\s+)?)(?P<value>\\*"[^"\\\r\n]{6,}\\*"|'[^'\r\n]{6,}'|(?:\[REDACTED(?: CREDENTIAL| PRIVATE KEY)?\]|[^\s,;])+)"#,
         )
         .unwrap()
     })

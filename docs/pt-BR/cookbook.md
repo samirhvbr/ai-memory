@@ -84,16 +84,25 @@ em um hook ou em um teste.
 Seu agente pode passar `source_files` para `memory_write_page`: os arquivos
 do repositório que a página descreve, cada um com o commit em relação ao qual foi verificado
 (`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, até 16). Antes de abrir um PR ou após um
-refactor, execute `ai-memory check-diff` (por exemplo, `ai-memory check-diff origin/main...HEAD`)
-para cruzar os arquivos alterados no git com `GET /api/v1/source-files` (correspondências em
-`_rules/`, `decisions/` e `gotchas/` aparecem primeiro), ou `ai-memory lint` para listar
-ocorrências `code_stale` quando um item de `source_files` foi removido ou modificado desde o
-commit registrado. Contra um servidor remoto sem acesso ao checkout, você também pode verificar
-manualmente:
+refactor, execute estes comandos a partir do seu checkout Git local. O servidor
+deve expor a [API de arquivos de origem](programmatic-memory.md#leia-vínculos-de-arquivos-de-origem)
+por meio de `serve --enable-api` ou `serve --enable-web`. O servidor pode rodar
+remotamente porque a CLI verifica o histórico Git localmente.
 
 ```bash
-ai-memory check-diff origin/main...HEAD
+ai-memory check-diff --base origin/main...HEAD
 ai-memory lint
+```
+
+`check-diff` lista páginas vinculadas a arquivos alterados na sua branch desde
+que ela divergiu de `origin/main`. Correspondências em `_rules/`, `decisions/`
+e `gotchas/` aparecem primeiro. `lint` reporta `code_stale` quando um arquivo
+vinculado foi removido ou modificado desde o commit registrado.
+
+Para uma verificação manual a partir do checkout, substitua o commit registrado
+e o caminho do arquivo de origem da página.
+
+```bash
 git --literal-pathspecs diff --quiet 3f2a9c1 -- bin/deploy.sh
 ```
 
@@ -558,6 +567,10 @@ ai-memory run --yolo claude
   de propósito: elas colidiriam com as flags do próprio harness (o Claude
   Code possui `--worktree`). As montagens de credenciais exigem o ai-jail 2.5.0; opções
   que o ai-jail instalado não possuir são ocultadas, e indicar uma constitui erro.
+  `--jail=protect-git-metadata` (ai-jail 3.8.0) impede o agente de gravar em
+  `.git/hooks`, `.git/config` e `.gitmodules`, sem tirar a capacidade de commitar.
+  Ela só liga: `no-protect-git-metadata` é recusado, então o ai-memory nunca
+  desliga uma proteção que sua própria configuração do ai-jail ativa.
 - **Conectando de volta ao ai-memory.** O processo isolado recebe automaticamente
   a URL resolvida do servidor e o caminho base da URL, incluindo um servidor remoto do
   `config.toml`. Um token root lido do `config.toml` ou de
@@ -657,30 +670,29 @@ com três consequências em um servidor solo:
 - **Não exporte a chave `aim_` globalmente no shell.** Chaves nativas `aim_`
   sempre autenticam como `AuthLevel::User` (mesmo para um usuário `root`) e
   recebem `403 Forbidden` nos endpoints `/admin/*` restritos ao root. Exportar
-  `AI_MEMORY_AUTH_TOKEN` substitui `bearer_token_file` em todos os comandos da
-  CLI e quebra subcomandos de administração (`api-key`, `profile`, `user`,
-  `move-session`). Injete a chave apenas nas execuções `run` com `--jail` ou
+  `AI_MEMORY_AUTH_TOKEN` faz todos os comandos da CLI autenticarem com ele em
+  vez de `bearer_token_file`, o que quebra subcomandos de administração
+  (`api-key`, `profile`, `user`, `move-session`). Credenciais que duram além do
+  comando (o auto-wire do `run` e a atualização de hooks do `upgrade`)
+  continuam vindo de `bearer_token_file`, a menos que `AI_MEMORY_SERVER_URL`
+  também esteja exportada: aí a URL e o token do ambiente ficam juntos. Injete
+  a chave apenas nas execuções `run` com `--jail` ou
   `--yolo` (sem `--no-jail`) com uma função curta em bash:
 
   ```bash
   ai-memory() {
-      local want_jail=0 no_jail=0 has_no_autowire=0 arg
+      local want_jail=0 no_jail=0 arg
       if [ "${1:-}" = "run" ] && [ -z "${AI_MEMORY_AUTH_TOKEN:-}" ] && [ -r "$HOME/.config/ai-memory/jail.token" ]; then
           for arg in "${@:2}"; do
               case "$arg" in
                   --) break ;;
                   --no-jail) no_jail=1 ;;
-                  --no-autowire) has_no_autowire=1 ;;
                   --jail|--jail=*|--yolo) want_jail=1 ;;
               esac
           done
       fi
       if [ "$want_jail" -eq 1 ] && [ "$no_jail" -eq 0 ]; then
-          if [ "$has_no_autowire" -eq 1 ]; then
-              AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory "$@"
-          else
-              AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory run --no-autowire "${@:2}"
-          fi
+          AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory "$@"
       else
           command ai-memory "$@"
       fi
@@ -688,14 +700,16 @@ com três consequências em um servidor solo:
   ```
 
   Execuções com `--jail` ou `--yolo` (sem `--no-jail`) recebem apenas a chave
-  `aim_` e `--no-autowire`, enquanto comandos admin e execuções comuns
-  continuam usando `bearer_token_file`. Passar `--no-autowire` impede que o
-  re-exec dentro do home privado do `ai-jail` (onde
-  `<data_dir>/autowire-state` fica oculto) rode o auto-wire novamente a cada
-  execução na jail e sobrescreva entradas MCP HTTP estáticas com a chave `aim_`
-  inline; configure cada harness uma vez fora da `--jail` (ou com
+  `aim_`, enquanto comandos admin e execuções comuns continuam usando
+  `bearer_token_file`. O re-exec dentro do home privado do `ai-jail` roda com
+  `AI_MEMORY_RUN_AUTOWIRE=false`, então não reescreve arquivos de configuração
+  do host montados via `--agent-state`, e o auto-wire preserva entradas
+  `mcp-bridge` existentes em vez de rebaixá-las para HTTP estático com token
+  inline. Quando uma ponte mantida aponta para outro servidor que não o
+  `server_url` configurado, a inicialização mostra a URL e o arquivo a editar.
+  Configure cada harness uma vez fora da `--jail` (ou com
   `ai-memory install-mcp --client <harness> --apply`) para que sessões sem
-  jail mantenham acesso root e sessões na jail usem `AI_MEMORY_AUTH_TOKEN`.
+  jail usem `bearer_token_file` e sessões na jail usem `AI_MEMORY_AUTH_TOKEN`.
 
 Consulte [`design-yolo-safety-ai-jail.md`](design-yolo-safety-ai-jail.md) para o
 contrato completo.
@@ -719,6 +733,33 @@ Escolha um único escopo por máquina: o Claude Code mescla hooks de projeto e d
 instalador avisa quando o arquivo não está no gitignore, e `ai-memory uninstall
 --only hooks --apply` a partir do checkout remove as entradas novamente.
 Apenas Claude Code; outros harnesses mantêm seus arquivos de hooks de nível de usuário.
+
+## Receita: pular a captura de hooks em execuções automatizadas
+
+Quando um script ou orquestrador executa `claude`, `codex` ou outro harness
+conectado em tarefas em lote ou worktrees temporárias, defina
+`AI_MEMORY_CAPTURE_OWNER` no ambiente do processo filho com qualquer rótulo que
+não seja espaço em branco:
+
+```bash
+AI_MEMORY_CAPTURE_OWNER=automation claude -p "Summarize the failing test"
+AI_MEMORY_CAPTURE_OWNER=automation codex exec "Verify the schema diff"
+```
+
+As quatro portas de entrada de hooks (`ai-memory hook` nativo, scripts POSIX
+shell, scripts PowerShell e plugins gerados para OpenCode, OpenCode 2, OMP, Pi
+e OpenClaw) verificam essa variável em tempo de execução. Como nenhum prefixo
+personalizado é inserido em `~/.claude/settings.json` ou `~/.codex/hooks.json`,
+o comportamento sobrevive a `ai-memory install-hooks --apply`,
+`ai-memory setup` e atualizações.
+
+Os processos filhos automatizados não gravam sessões, observações, arquivos de
+spool nem tarefas de consolidação. A consulta via MCP continua ativa, e as
+solicitações iniciais de handoff enviam `claim=0` para que handoffs abertos da
+sua próxima sessão interativa nunca sejam consumidos. Exporte a variável apenas
+para o processo automatizado para que terminais interativos normais continuem
+capturando. Contrato completo:
+[`external-lifecycle.md`](external-lifecycle.md#pular-a-captura-de-hooks-em-execuções-automatizadas).
 
 ## Receita: enviar repositórios diferentes para servidores diferentes
 

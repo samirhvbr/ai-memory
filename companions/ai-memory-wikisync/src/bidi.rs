@@ -43,6 +43,25 @@ const RECREATED_KEYS: &[&str] = &[
     "last_modified_by",
 ];
 
+/// The OKF type the server's `okf::derive_type` would assign to a full
+/// `memory_write_page` here. Imports cannot carry a semantic `kind` or
+/// `slot_kind` override; the existing metadata check refuses those keys.
+fn imported_okf_type(path: &str) -> &'static str {
+    match paths::family_of(path) {
+        "sessions" => "Session Summary",
+        "_rules" => "Rule",
+        "gotchas" => "Gotcha",
+        "decisions" => "Decision",
+        "procedures" => "Procedure",
+        "concepts" => "Concept",
+        "runbooks" => "Runbook",
+        "_slots" => "State",
+        "_lint" => "Lint Report",
+        "_pending" => "Pending Note",
+        _ => "Note",
+    }
+}
+
 /// Which side wins a page changed on both sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prefer {
@@ -141,7 +160,9 @@ pub fn decide(
                     // bytes. Only a matching version proves no server edit.
                     same_version == Some(true)
                 } else {
-                    base.hash == server_hash
+                    // The same version id also proves it when an upgrade
+                    // changed how the page renders.
+                    base.hash == server_hash || same_version == Some(true)
                 }
             });
             match disk_hash {
@@ -178,6 +199,23 @@ pub fn keys_an_import_would_clear(frontmatter: &Value) -> Vec<String> {
         .filter(|key| !RECREATED_KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
+    // PageMeta::from_server exports only strings. A full write would
+    // silently discard the rest, even on a body-only edit.
+    for key in ["tags", "title", "type"] {
+        let Some(value) = map.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let exported = if key == "tags" {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        } else {
+            value.is_string()
+        };
+        if !exported {
+            keys.push(key.to_owned());
+        }
+    }
     keys.sort();
     keys
 }
@@ -392,9 +430,7 @@ pub async fn run(args: &SyncArgs, mode: SyncMode) -> Result<Outcome> {
     Ok(outcome)
 }
 
-/// Refuse to write through a server that would ignore the preconditions:
-/// one without `expected_page_id` in its tool schema, or whose `/api/v1`
-/// pages carry no version id to send.
+/// Check each precondition and tool needed by the planned server mutations.
 async fn ensure_conditional_writes(mcp: &McpClient, plan: &Plan) -> Result<()> {
     let missing_id = plan
         .imports
@@ -407,7 +443,17 @@ async fn ensure_conditional_writes(mcp: &McpClient, plan: &Plan) -> Result<()> {
     if missing_id {
         bail!("{}; nothing was written", mcp::server_too_old());
     }
-    if let Err(error) = mcp.ensure_conditional_writes().await {
+    let mut required = Vec::new();
+    if plan.imports.iter().any(|import| import.create) {
+        required.push(("memory_write_page", "create_only"));
+    }
+    if plan.imports.iter().any(|import| !import.create) {
+        required.push(("memory_write_page", "expected_page_id"));
+    }
+    if !plan.server_deletes.is_empty() {
+        required.push(("memory_delete_page", "expected_page_id"));
+    }
+    if let Err(error) = mcp.ensure_conditional_tools(&required).await {
         bail!("{error:#}; nothing was written");
     }
     Ok(())
@@ -467,17 +513,11 @@ async fn build_plan(
 
     for path in all {
         let disk = sync::read_disk(dest_root, &path)?;
-        if disk
-            .as_ref()
-            .is_some_and(|disk| disk.len() > MAX_BODY_BYTES)
-        {
-            plan.refused.push(Refusal {
-                path,
-                reason: format!("file is larger than {MAX_BODY_BYTES} bytes"),
-            });
-            continue;
-        }
         let base = old_state.pages.get(&path);
+        let matching_base = base.filter(|base| {
+            disk.as_ref()
+                .is_some_and(|disk| state::sha256_hex(disk) == base.hash)
+        });
         let mut current: Option<ApiPage> = None;
         let mut etag = None;
         let mut rendered = None;
@@ -485,12 +525,7 @@ async fn build_plan(
             // An edited file needs metadata and a version id from the same
             // read we classify. Following a 304 with a full read could pick
             // up a concurrent edit and import over it without a conflict.
-            let hint = base
-                .filter(|base| {
-                    disk.as_ref()
-                        .is_some_and(|disk| state::sha256_hex(disk) == base.hash)
-                })
-                .and_then(|base| base.etag.as_deref());
+            let hint = matching_base.and_then(|base| base.etag.as_deref());
             let read = api
                 .read_page(&run_args.workspace, &run_args.project, &path, hint)
                 .await?;
@@ -500,6 +535,20 @@ async fn build_plan(
                 current = Some(page);
             }
         }
+        // Export adds frontmatter after checking the body limit. Recognize
+        // those exact bytes from the last sync or, on a fresh checkout,
+        // from the server. Keep the file limit for new or edited input.
+        if let Some(bytes) = disk.as_deref()
+            && bytes.len() > MAX_BODY_BYTES
+            && matching_base.is_none()
+            && rendered.as_deref().map(str::as_bytes) != Some(bytes)
+        {
+            plan.refused.push(Refusal {
+                path,
+                reason: format!("file is larger than {MAX_BODY_BYTES} bytes"),
+            });
+            continue;
+        }
         let server = match (&rendered, on_server.contains(&path)) {
             (Some(bytes), _) => ServerSide::Rendered(
                 bytes.as_bytes(),
@@ -508,7 +557,19 @@ async fn build_plan(
             (None, true) => ServerSide::NotModified,
             (None, false) => ServerSide::Absent,
         };
-        match decide(disk.as_deref(), base, server, policy) {
+        let fresh_old_export = base.is_none()
+            && match (current.as_ref().and_then(sync::derived_title_export), &disk) {
+                (Some(old), Some(disk)) => old.as_bytes() == disk.as_slice(),
+                _ => false,
+            };
+        let action = if fresh_old_export {
+            // Without a base an earlier build's export would be a conflict;
+            // it holds nothing the server lacks, so rewrite it.
+            Action::Export { create: false }
+        } else {
+            decide(disk.as_deref(), base, server, policy)
+        };
+        match action {
             Action::Unchanged => {
                 if let Some(bytes) = &rendered {
                     plan.adopted.insert(
@@ -543,7 +604,7 @@ async fn build_plan(
                     // still needs the page's metadata keys and version id.
                     current = Some(full_page(api, run_args, &path).await?);
                 }
-                plan_import(&mut plan, path, create, disk, current.as_ref());
+                plan_import(&mut plan, path, create, disk, base, current.as_ref());
             }
             Action::Conflict if stateless_check && base.is_none() => plan.differs.push(path),
             Action::Conflict => {
@@ -628,9 +689,10 @@ fn plan_import(
     path: String,
     create: bool,
     disk: Vec<u8>,
+    base: Option<&PageState>,
     current: Option<&ApiPage>,
 ) {
-    let (meta, body) = match page_file::parse(&disk) {
+    let (mut meta, body) = match page_file::parse(&disk) {
         Ok(parsed) => parsed,
         Err(error) => {
             plan.refused.push(Refusal {
@@ -652,6 +714,34 @@ fn plan_import(
                 ),
             });
             return;
+        }
+        let default_type = imported_okf_type(&path);
+        if let Some(okf_type) = page.frontmatter.get("type").and_then(Value::as_str)
+            && !okf_type.trim().is_empty()
+            && okf_type != default_type
+        {
+            plan.refused.push(Refusal {
+                path,
+                reason: format!(
+                    "cannot import: a full write would replace OKF type {okf_type:?} with \
+                     {default_type:?}; edit this page through ai-memory instead"
+                ),
+            });
+            return;
+        }
+        // A file exported by an earlier build carries the server's derived title
+        // as `title:`. Sending it back would pin the title. Only a base that
+        // is that export proves the line was not typed in Git: a person who
+        // adds `title:` sets an explicit title, even one equal to the heading.
+        let base_is_old_export = base.is_some_and(|base| {
+            sync::derived_title_export(page)
+                .is_some_and(|old| state::sha256_hex(old.as_bytes()) == base.hash)
+        });
+        if base_is_old_export
+            && page.frontmatter.get("title").is_none()
+            && meta.title.as_deref() == Some(&page.title)
+        {
+            meta.title = None;
         }
     }
     plan.imports.push(Import {
@@ -1308,6 +1398,45 @@ mod tests {
         );
     }
 
+    /// A newer build can render an unchanged page differently, such as
+    /// dropping a derived `title:`. The unchanged version id still proves
+    /// the server untouched, so a repository edit imports; control: a new
+    /// version id with different bytes is still a conflict.
+    #[test]
+    fn an_unchanged_version_id_is_not_a_server_edit_when_the_rendering_changed() {
+        let old = b"---\ntitle: \"DB\"\n---\n# DB\n".as_slice();
+        let rerendered = b"---\n---\n# DB\n".as_slice();
+        let repo = b"---\ntitle: \"DB\"\n---\n# Database\n".as_slice();
+        let none = Policy::default();
+        assert_eq!(
+            decide(
+                Some(repo),
+                Some(&base(old)),
+                ServerSide::Rendered(rerendered, Some("v1")),
+                none
+            ),
+            Action::Import { create: false }
+        );
+        assert_eq!(
+            decide(
+                Some(old),
+                Some(&base(old)),
+                ServerSide::Rendered(rerendered, Some("v1")),
+                none
+            ),
+            Action::Export { create: false }
+        );
+        assert_eq!(
+            decide(
+                Some(repo),
+                Some(&base(old)),
+                ServerSide::Rendered(rerendered, Some("v2")),
+                none
+            ),
+            Action::Conflict
+        );
+    }
+
     #[test]
     fn a_pending_import_requires_both_version_ids_to_accept_a_new_repo_edit() {
         let submitted = b"submitted file";
@@ -1466,6 +1595,17 @@ mod tests {
             keys_an_import_would_clear(&consolidated),
             vec!["kind", "sources", "summary"]
         );
+        assert!(keys_an_import_would_clear(&json!({"tags": null})).is_empty());
+        assert!(keys_an_import_would_clear(&json!({"tags": []})).is_empty());
+        assert_eq!(
+            keys_an_import_would_clear(&json!({"tags": ["db", 2026], "summary": "s"})),
+            vec!["summary", "tags"]
+        );
+        assert_eq!(
+            keys_an_import_would_clear(&json!({"type": ["Decision", "ADR"], "title": 2026})),
+            vec!["title", "type"]
+        );
+        assert!(keys_an_import_would_clear(&json!({"type": null, "title": null})).is_empty());
         assert!(keys_an_import_would_clear(&json!(null)).is_empty());
     }
 }

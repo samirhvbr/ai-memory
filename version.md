@@ -1,7 +1,7 @@
 # Version — samirhvbr fork of ai-memory
 
-**Current version:** `0.3.21`
-**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `4aa694af1` (`v3.7.1`)
+**Current version:** `0.3.22`
+**Upstream:** [akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory) @ `4f4a1dfe7` (`v3.8.1`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
 that reads a version here takes the first one it finds. Pointing that at the
@@ -30,6 +30,29 @@ Where the memory server runs and which upstream release it is on: [`docs/mem-shv
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.3.22 - sync the fork with upstream v3.8.1
+
+Merged upstream `main` at `4f4a1dfe7`, the `v3.8.1` release commit, 1,625
+commits after `v3.7.1`. It merged clean, with no upstream commit rewritten and
+no force-push. The tree differs from `v3.8.1` only in `version.md`,
+`docs/ci.md` and `docs/mem-shvia-org.md`.
+
+This entry syncs source only. `mem.shvia.org` keeps running the published
+`3.7.0` image, and no upgrade was rehearsed. When production moves, it has to
+account for these:
+
+- Eleven migrations, V119 to V129, come on top of V118 from `3.7.1`. All of
+  them belong to messages, handoffs, projects and sessions, and V123 and V126
+  rebuild the `sessions` table to accept a new agent kind. An older build
+  refuses a newer store, as the `3.7.1` rehearsal showed, so the upgrade needs
+  a copy of the stopped store to go back to, like the last one did.
+- `llm_reasoning_effort` now also applies to Gemini and Vertex, which ignored
+  it until now. Thinking tokens count against the output limit.
+- Hermes hooks route each gateway session to the project of its own directory.
+  Observations already filed under the gateway's project stay there.
+- The `ai-memory-durable-pages` skill no longer pins every decision it
+  records. Clients get the new skill with `ai-memory install-skills`.
 
 ## 0.3.21 - sync the fork with upstream v3.7.1
 

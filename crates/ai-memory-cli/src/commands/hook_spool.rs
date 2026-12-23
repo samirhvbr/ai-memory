@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ai_memory_core::lower_hex;
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 
@@ -561,6 +562,43 @@ impl SpoolEntry {
     }
 }
 
+/// Deliver one event straight to its endpoint, for a hook whose spool cannot
+/// be written: a harness sandbox that confines a hook's writes to the
+/// workspace denies the data directory, and the event would otherwise be lost
+/// on the spot (#2952). One attempt with the entry's own credential, bounded
+/// as a whole by `timeout`; nothing is retried, because the spool is where a
+/// retry would wait. Returns whether the server acknowledged the event.
+///
+/// An OIDC entry uses the stored access token only while it is valid and is
+/// not sent otherwise. It is never refreshed here: the data directory that
+/// refused the spool would refuse the rotated token too.
+pub async fn deliver_unspooled(entry: &SpoolEntry, data_dir: &Path, timeout: Duration) -> bool {
+    let bearer = match entry.auth_mode {
+        AuthMode::Static => entry.token.clone(),
+        AuthMode::Anonymous => None,
+        AuthMode::Oidc => {
+            match crate::auth_bearer::stored_oidc_unrefreshed(&data_dir.join("auth.json")) {
+                Some(access) => Some(access),
+                None => return false,
+            }
+        }
+    };
+    let connect_timeout = timeout.min(CONNECT_TIMEOUT);
+    let client = build_client_with_connect_timeout(connect_timeout);
+    let post = post_hook_with_connect_timeout(
+        &client,
+        &entry.url,
+        &entry.body,
+        bearer.as_deref(),
+        timeout,
+        connect_timeout,
+    );
+    matches!(
+        tokio::time::timeout(timeout, post).await,
+        Ok(PostOutcome::Delivered)
+    )
+}
+
 /// Outcome of a drain pass.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DrainResult {
@@ -1058,7 +1096,7 @@ fn recovery_interval_key(journal_id: &str) -> std::io::Result<String> {
         ));
     }
     use sha2::{Digest as _, Sha256};
-    Ok(format!("{:x}", Sha256::digest(journal_id.as_bytes())))
+    Ok(lower_hex(Sha256::digest(journal_id.as_bytes())))
 }
 
 fn recovery_coordinate_key(
@@ -1083,7 +1121,7 @@ fn recovery_coordinate_key(
         hasher.update(value.len().to_be_bytes());
         hasher.update(value.as_bytes());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(hasher.finalize()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1411,7 +1449,7 @@ pub async fn drain_until_quiescent_locked_with_live_token(
 /// many parallel sessions share one spool against a remote, gated server, and
 /// the spool then grows to its cap and evicts undelivered events. A server
 /// without `/hook/batch` (a pre-upgrade build) answers `404`/`405`, and the
-/// drain transparently falls back to per-event `POST /hook`.
+/// drain transparently falls back to per-event `POST /hook` for that endpoint.
 ///
 /// A delivered event is deleted; a failed one is charged a retry attempt
 /// (dropped at the configured limit, unless it is zero); a `429` (saturation)
@@ -1559,7 +1597,7 @@ async fn drain_with_live_token_and_connect_timeout(
     let max_attempts = max_attempts.0;
 
     let mut idx = 0;
-    let mut batch_supported = true;
+    let mut unsupported_batch_endpoints = std::collections::HashSet::new();
     // Endpoints that proved unreachable during THIS pass. A spooled entry
     // carries the URL it was captured against, so a spool can hold entries
     // addressed to a port nothing listens on any more (an old `--bind`, a
@@ -1604,9 +1642,8 @@ async fn drain_with_live_token_and_connect_timeout(
         let Some(entry) = load_live_entry(&path, &mut result) else {
             continue;
         };
-        if unreachable_endpoints.contains(&batch_endpoint(&entry.url))
-            || saturated_endpoints.contains(&batch_endpoint(&entry.url))
-        {
+        let base = batch_endpoint(&entry.url);
+        if unreachable_endpoints.contains(&base) || saturated_endpoints.contains(&base) {
             // Already unavailable this pass. Leave it queued and do not bump
             // attempts: it was never actually attempted.
             result.remaining += 1;
@@ -1618,21 +1655,16 @@ async fn drain_with_live_token_and_connect_timeout(
         }
 
         let bearer = entry_bearer(&entry, &client, data_dir, &mut oidc_cache).await;
-        let credential = (
-            batch_endpoint(&entry.url),
-            entry.profile.clone(),
-            bearer.clone(),
-        );
+        let credential = (base.clone(), entry.profile.clone(), bearer.clone());
         if rejected_credentials.contains(&credential) {
             result.remaining += 1;
             continue;
         }
 
-        if batch_supported {
+        if !unsupported_batch_endpoints.contains(&base) {
             // Extend the chunk over consecutive entries sharing the same batch
             // endpoint AND bearer (one request carries one Authorization header),
             // bounded by item count and body bytes.
-            let base = batch_endpoint(&entry.url);
             let mut bytes = entry_wire_len(&entry);
             let mut chunk = Vec::with_capacity(MAX_BATCH_ITEMS.min(files.len() - idx + 1));
             chunk.push((path, entry));
@@ -1807,11 +1839,10 @@ async fn drain_with_live_token_and_connect_timeout(
                     }
                     BatchOutcome::Unsupported => {
                         // Pre-upgrade server with no /hook/batch: fall back to the
-                        // per-event path for the current chunk and the rest of the
-                        // drain. Do not rewind: entries skipped while building this
-                        // chunk (unparseable/stale/malformed) have already been
-                        // handled locally and must not be charged twice.
-                        batch_supported = false;
+                        // per-event path for the current chunk and later entries
+                        // for this endpoint. Do not rewind: entries skipped while
+                        // building this chunk have already been handled locally.
+                        unsupported_batch_endpoints.insert(base.clone());
                         for (pos, (path, entry)) in chunk.iter().enumerate() {
                             if started.elapsed() >= total_budget {
                                 result.remaining +=
@@ -2696,6 +2727,36 @@ fn list_entries(spool: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2996: one hook call spools a turn's transcript prompts and then its
+    /// `Stop`, and the drain sends files in name order. Entries that share a
+    /// millisecond must still sort in enqueue order (the per-process sequence
+    /// breaks the tie), so the order never depends on the clock ticking.
+    #[test]
+    fn entries_spooled_in_one_millisecond_drain_in_enqueue_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = tmp.path().join("spool");
+        let created_ms = 1_700_000_000_000;
+        // The test build caps the spool at `MAX_SPOOL_FILES` (3) entries.
+        let bodies = ["prompt-1", "prompt-2", "stop"];
+        for body in bodies {
+            let mut entry = entry_for("http://127.0.0.1:1/hook".into(), body.into(), None, false);
+            entry.created_ms = created_ms;
+            enqueue(&spool, &entry).unwrap();
+        }
+        let (mut files, unreadable) = list_entries(&spool).unwrap();
+        assert_eq!(unreadable, 0);
+        files.sort();
+        let drained: Vec<String> = files
+            .iter()
+            .map(|path| {
+                serde_json::from_slice::<SpoolEntry>(&std::fs::read(path).unwrap())
+                    .unwrap()
+                    .body
+            })
+            .collect();
+        assert_eq!(drained, bodies);
+    }
 
     #[test]
     fn stranded_complete_temp_entry_is_adopted_only_after_the_grace_period() {
@@ -6082,6 +6143,40 @@ mod tests {
             3,
             "one /hook/batch 404, then a per-event POST per remaining event"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_fallback_applies_only_to_the_unsupported_endpoint() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        let legacy_requests = Arc::new(AtomicUsize::new(0));
+        let modern_requests = Arc::new(AtomicUsize::new(0));
+        let legacy = serve_counting_hook(legacy_requests.clone(), "404 Not Found").await;
+        let modern = serve_counting_hook(modern_requests.clone(), "200 OK").await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        for (i, addr) in [&legacy, &modern, &modern, &legacy].into_iter().enumerate() {
+            write_spool_entry(
+                &spool,
+                &format!("evt-{i}.json"),
+                format!("http://{addr}/hook?event=e{i}"),
+            );
+        }
+
+        let r = drain(
+            &spool,
+            tmp.path(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(r.sent, 4);
+        assert_eq!(r.remaining, 0);
+        assert_eq!(r.dropped, 0);
+        assert!(list_entries(&spool).unwrap().0.is_empty());
+        assert_eq!(legacy_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(modern_requests.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

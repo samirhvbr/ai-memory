@@ -21,7 +21,7 @@ use crate::EmbeddingCoord;
 use crate::cold_cluster::cosine_distance;
 use crate::consolidator::title_collision_key;
 use crate::source_files::{CodeStaleDrift, CodeStaleStatus, inspect_source_files_in_repo};
-use ai_memory_core::{PageId, PagePath, ProjectId, Tier, WorkspaceId};
+use ai_memory_core::{PagePath, ProjectId, Tier, WorkspaceId};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmOperationId, LlmProvider, LlmWorkload, Role,
     complete_structured_with_operation_id,
@@ -747,36 +747,32 @@ async fn detected_contradiction_pass(
         return Ok(Vec::new());
     }
 
-    let by_id: std::collections::HashMap<PageId, &DecayCandidate> =
-        eligible.iter().map(|c| (c.id, *c)).collect();
-
-    // One bounded embeddings load (invariant #2). Mismatched-triple rows are
-    // skipped inside the store; a missing embedder yields no rows.
-    let embeddings = reader
-        .load_embeddings(
+    // Select the cold IDs in SQL so unrelated vectors are never decoded.
+    let mut embeddings = reader
+        .embedding_vectors_for_pages(
             workspace_id,
             project_id,
+            eligible.iter().map(|c| c.id).collect(),
             coord.provider.clone(),
             coord.model.clone(),
             coord.dim,
         )
         .await?;
 
-    let mut pages: Vec<BandCandidate> = Vec::new();
-    for e in &embeddings {
-        if let Some(c) = by_id.get(&e.id) {
-            pages.push(BandCandidate {
+    let mut pages: Vec<BandCandidate> = eligible
+        .into_iter()
+        .filter_map(|c| {
+            embeddings.remove(&c.id).map(|vector| BandCandidate {
                 path: c.path.as_str().to_string(),
-                vector: e.vector.clone(),
-            });
-        }
-    }
+                vector,
+            })
+        })
+        .collect();
     // No stored vectors for the cold set ⇒ clean no-op.
     if pages.len() < 2 {
         return Ok(Vec::new());
     }
-    // Deterministic input order regardless of the DB row order load_embeddings
-    // returned, so findings and the cap are reproducible.
+    // Visit pairs in path order so findings and the cap are reproducible.
     pages.sort_by(|a, b| a.path.cmp(&b.path));
 
     Ok(detected_contradiction_findings(
@@ -819,7 +815,8 @@ async fn contradiction_pass(
     );
     for c in &subset {
         let preview = wiki
-            .read_page(workspace_id, project_id, &c.path)
+            .read_page_async(workspace_id, project_id, &c.path)
+            .await
             .map(|md| md.body.chars().take(400).collect::<String>())
             .unwrap_or_else(|_| "(unable to read)".into());
         prompt.push_str(&format!("## `{}`\n\n{}\n\n---\n\n", c.path, preview));
@@ -1002,7 +999,7 @@ async fn write_report_page(
     llm_pass: Option<&LlmPass>,
 ) -> Result<(), LintError> {
     let date = Timestamp::now()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%d")
         .to_string();
     // One stable path per project: each run supersedes the previous
@@ -1033,6 +1030,36 @@ async fn write_report_page(
     Ok(())
 }
 
+/// Finding text quotes feedback reasons and LLM output, which may carry
+/// `[[...]]` or `[label](path)`. Escaped, the report shows the same text but
+/// is not indexed as linking to those targets, so the next run does not flag
+/// the report itself as a broken link.
+fn escape_link_syntax(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('[', r"\[")
+        .replace(']', r"\]")
+}
+
+/// `text` as an inline code span whose backtick fence is longer than any
+/// backtick run inside it, so an LLM-emitted page string cannot close the
+/// span early and put a link outside it (CommonMark 6.1). Code spans are not
+/// indexed as links.
+fn code_span(text: &str) -> String {
+    // The link extractor reads line by line, so a line break would leave the
+    // rest of the value outside the span.
+    let text = text.replace(['\r', '\n'], " ");
+    let text = text.as_str();
+    let longest_run = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run + 1);
+    // A span that starts or ends with a backtick needs a space inside the
+    // fence; CommonMark strips one such space from each side.
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
 fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String {
     let mut buf = String::new();
     buf.push_str("# Lint findings\n\n");
@@ -1045,15 +1072,20 @@ fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String 
         buf.push_str(&format!("LLM contradiction pass: {at}.\n\n"));
     }
     for (i, f) in report.findings.iter().enumerate() {
-        buf.push_str(&format!("## {} — {} ({})\n\n", i + 1, f.kind, f.severity));
-        buf.push_str(&format!("{}\n\n", f.message));
+        buf.push_str(&format!(
+            "## {} — {} ({})\n\n",
+            i + 1,
+            escape_link_syntax(&f.kind),
+            escape_link_syntax(&f.severity)
+        ));
+        buf.push_str(&format!("{}\n\n", escape_link_syntax(&f.message)));
         if let Some(detail) = &f.detail {
-            buf.push_str(&format!("{detail}\n\n"));
+            buf.push_str(&format!("{}\n\n", escape_link_syntax(detail)));
         }
         if !f.pages.is_empty() {
             buf.push_str("Pages:\n");
             for p in &f.pages {
-                buf.push_str(&format!("- `{p}`\n"));
+                buf.push_str(&format!("- {}\n", code_span(p)));
             }
             buf.push('\n');
         }
@@ -1064,6 +1096,47 @@ fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2886: every field the report echoes can come from an LLM reply or a
+    /// feedback reason. None of it may index as a link from the report, in
+    /// any form the link extractor parses, or the next run flags the report.
+    #[test]
+    fn rendered_report_indexes_no_link_from_echoed_finding_text() {
+        let hostile = "see [[other:a.md]], ![[b.md]], [[c.md|label]], [x](d.md), \
+                       [y](<e f.md> \"t\"), \\[[g.md]] and \\\\[z](h.md)";
+        let report = LintReport {
+            findings: vec![LintFinding {
+                kind: "[[kind.md]]".into(),
+                severity: "[s](sev.md)".into(),
+                message: hostile.into(),
+                pages: vec![
+                    "notes/real.md".into(),
+                    "a` [[p1.md]] `b".into(),
+                    "``x`` [q](p2.md)".into(),
+                    "line\n[[p3.md]]".into(),
+                ],
+                detail: Some(format!("{hostile}\n\nsecond paragraph [[i.md]]")),
+            }],
+        };
+        let body = render_markdown(&report, None);
+        let page = PagePath::new(REPORT_PATH).unwrap();
+        let links = ai_memory_wiki::extract_links(&body, &page);
+        assert!(links.is_empty(), "{links:?}\n{body}");
+
+        // Control: the same text unescaped does index, so the assertion
+        // above measures the escaping and not a blind extractor.
+        let raw = ai_memory_wiki::extract_links(hostile, &page);
+        assert_eq!(raw.len(), 7, "{raw:?}");
+        assert!(body.contains("- `notes/real.md`\n"), "{body}");
+    }
+
+    #[test]
+    fn code_span_fence_outlasts_every_backtick_run() {
+        assert_eq!(code_span("a.md"), "`a.md`");
+        assert_eq!(code_span("a`b"), "``a`b``");
+        assert_eq!(code_span("`a``"), "``` `a`` ```");
+        assert_eq!(code_span("a\nb"), "`a b`");
+    }
 
     /// The whole point of #426: an operator who never touched `[decay]`
     /// must see byte-identical behaviour. `0.6 / 0.02` is exactly 30.

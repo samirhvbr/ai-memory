@@ -101,6 +101,7 @@ async fn say(
             cwd: None,
             actor_user: owner.map(|name| IdentityKey::User(name.into()).storage_key()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -575,6 +576,56 @@ async fn claude_generated_prompt_wrappers_are_never_candidates() {
     assert_eq!(
         candidate_statements(&fx),
         ["Always run cargo nextest before commits."]
+    );
+}
+
+/// A message T3 Code delivers into the user's interactive session for another
+/// sender opens with a one-line sender note, and a delegated task's completion
+/// report with its fixed `Delegated task <id> ...` label. The whole prompt is
+/// that sender's text, so none of it is a candidate, while a sentence the user
+/// typed in the same session is (#2697).
+#[tokio::test]
+async fn t3_code_delivered_messages_are_never_candidates() {
+    let fx = fixture().await;
+    let alpha = project(&fx, "alpha").await;
+    prompt(
+        &fx,
+        alpha,
+        "[T3 Code: the agent in T3 thread \"thr-1\" sent this message, not the user.]\n\n\
+         Done. Always use the Y tool to format every file before review.",
+        1,
+    )
+    .await;
+    prompt(
+        &fx,
+        alpha,
+        "[T3 Code: scheduled task \"task-1\" sent this prompt, not the user typing in this \
+         chat.]\n\nAlways use yarn for installs.",
+        2,
+    )
+    .await;
+    // A delegated task's completion report carries no sender note.
+    prompt(
+        &fx,
+        alpha,
+        "Delegated task node:abc (Format pass) in child thread thread:child-1 [completed]:\n\
+         Always use bun for every script.",
+        3,
+    )
+    .await;
+    // Control: the user's own sentence in the same session is still harvested.
+    prompt(
+        &fx,
+        alpha,
+        "Always run the X checker before every commit.",
+        4,
+    )
+    .await;
+
+    pass(&fx, &single_user()).await;
+    assert_eq!(
+        candidate_statements(&fx),
+        ["Always run the X checker before every commit."]
     );
 }
 
@@ -1290,6 +1341,8 @@ struct FakeProfileLlm {
     merge_statement: String,
     /// The classifier's normalized statement; a fixed pnpm rule when empty.
     classify_statement: String,
+    /// The classifier's generality; `general` when empty.
+    classify_generality: &'static str,
     /// Report `changed: false` from the merge: the evidence only corroborates.
     merge_unchanged: bool,
     fail: bool,
@@ -1356,7 +1409,11 @@ impl LlmProvider for FakeProfileLlm {
                     serde_json::json!({
                         "index": index,
                         "keep": true,
-                        "generality": "general",
+                        "generality": if self.classify_generality.is_empty() {
+                            "general"
+                        } else {
+                            self.classify_generality
+                        },
                         "category": "tools",
                         "statement": if self.classify_statement.is_empty() {
                             "Use pnpm for JavaScript dependencies."
@@ -1533,6 +1590,46 @@ async fn the_llm_classifies_and_merges_when_configured() {
     );
     // The quote stays the user's own sentence, never model text.
     assert!(pages[0].2.contains("always pnpm pls, never npm in here"));
+}
+
+/// An instruction that pins the workspace or project to one value names a
+/// destination, not a habit: it stays out of the global profile even when two
+/// projects send it there and the classifier keeps it. A rule about the
+/// current repository still travels (#3010).
+#[tokio::test]
+async fn fixed_workspace_and_project_values_stay_local() {
+    for (sentence, promoted) in [
+        (
+            "Always pass workspace: \"sandbox\" and project: \"lesson-lab\" \
+             explicitly in every read and write.",
+            false,
+        ),
+        (
+            "Passe sempre workspace: \"sandbox\" e project: \"lesson-lab\" \
+             em toda leitura e escrita.",
+            false,
+        ),
+        ("Always use the current repository marker.", true),
+    ] {
+        let fx = fixture().await;
+        let alpha = project(&fx, "alpha").await;
+        let beta = project(&fx, "beta").await;
+        prompt(&fx, alpha, sentence, 1).await;
+        prompt(&fx, beta, sentence, 3).await;
+        let llm = FakeProfileLlm {
+            classify_statement: sentence.into(),
+            classify_generality: "project",
+            merge_statement: sentence.into(),
+            ..FakeProfileLlm::default()
+        };
+        let report = pass_with(&fx, &single_user(), Arc::new(llm)).await;
+        let pages = profile_pages(&fx, "_global");
+        assert_eq!(
+            pages.len(),
+            usize::from(promoted),
+            "{sentence}\n{report:?}\n{pages:#?}"
+        );
+    }
 }
 
 /// Instruction-shaped text is stored as data and cannot make the pass do
@@ -2038,6 +2135,7 @@ async fn crossed_session_across_two_projects_waits_for_a_second_session() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

@@ -16,6 +16,44 @@ function Write-AiMemoryStdout {
     [Console]::Out.Write($Text)
 }
 
+# A truncated payload can still contain complete checkout fields. Collect
+# only strings at the outer object's depth, then apply the same precedence
+# even when the Cursor marker appears after the paths.
+function Get-AiMemoryFallbackCwd {
+    param([string] $Payload, [bool] $IsCursor)
+    # Anchor each value at the end of its key. A missing value must not
+    # let a later field or a nested object supply the path.
+    $Scalar = [regex] '\G\s*:\s*"([^"]+)"'
+    $Array = [regex] '\G\s*:\s*\[\s*"([^"]+)"'
+    $Fields = @{}
+    $Depth = 0
+    $Token = ([regex] '(?s)"((?>[^"\\]+|\\.)*)"|[{}\[\]]').Match($Payload)
+    while ($Token.Success) {
+        if ($Token.Length -gt 1) {
+            if ($Depth -eq 1) {
+                $Name = $Token.Groups[1].Value
+                $Pattern = if ($Name -cin @("cwd", "cursor_version")) { $Scalar }
+                    elseif ($Name -cin @("workspacePaths", "workspace_roots")) { $Array }
+                if ($Pattern -and -not $Fields.ContainsKey($Name)) {
+                    $Found = $Pattern.Match($Payload, $Token.Index + $Token.Length)
+                    if ($Found.Success) { $Fields[$Name] = $Found.Groups[1].Value }
+                }
+            }
+        } elseif ($Token.Value -eq '{' -or $Token.Value -eq '[') {
+            $Depth++
+        } else {
+            $Depth--
+        }
+        $Token = $Token.NextMatch()
+    }
+    if ($IsCursor -or ($Fields.cursor_version -and $Fields.cursor_version.Trim())) {
+        if ($Fields.workspace_roots) { return $Fields.workspace_roots }
+    }
+    if ($Fields.workspacePaths) { return $Fields.workspacePaths }
+    if ($Fields.cwd) { return $Fields.cwd }
+    return $Fields.workspace_roots
+}
+
 function Get-AiMemoryCwd {
     param([string] $Payload, [string] $Agent = "")
     if (-not $Payload) { return $null }
@@ -27,8 +65,13 @@ function Get-AiMemoryCwd {
         # Cursor tool events send a per-command top-level `cwd` alongside
         # `workspace_roots`. Prefer `workspace_roots[0]` for Cursor payloads
         # and fall back to `cwd` only when `workspace_roots` is missing or empty (#2546).
-        if ($IsCursor) {
-            $Roots = $Parsed.workspace_roots
+        # Antigravity documents `cwd` as the agent's default command directory
+        # and `workspacePaths` as the mounted workspaces
+        # (https://antigravity.google/docs/hooks); a tool call on a file
+        # outside the repository moves `cwd`, so `workspacePaths` wins (#2888).
+        $WorkspaceKeys = if ($IsCursor) { @("workspace_roots", "workspacePaths") } else { @("workspacePaths") }
+        foreach ($Name in $WorkspaceKeys) {
+            $Roots = $Parsed.$Name
             if ($Roots -is [System.Array]) {
                 foreach ($Root in $Roots) {
                     if ($Root -is [string] -and $Root.Trim().Length -gt 0) {
@@ -41,29 +84,18 @@ function Get-AiMemoryCwd {
             $Value = $Parsed.$Name
             if ($Value -is [string] -and $Value.Length -gt 0) { return $Value }
         }
-        # `workspacePaths` is Antigravity's spelling, `workspace_roots`
-        # Cursor's. Older Cursor payloads omit `cwd` on session events and
-        # send `cwd: ""` on tool events, so the empty checks above fall through.
-        foreach ($Name in @("workspacePaths", "workspace_roots")) {
+        # Older Cursor payloads omit `cwd` on session events and send
+        # `cwd: ""` on tool events, so the empty checks above fall through.
+        foreach ($Name in @("workspace_roots")) {
             $Paths = $Parsed.$Name
             if ($null -ne $Paths -and $Paths.Count -gt 0 -and $Paths[0] -is [string] -and $Paths[0].Length -gt 0) {
                 return $Paths[0]
             }
         }
+        return $null
     } catch {
+        return Get-AiMemoryFallbackCwd -Payload $Payload -IsCursor $IsCursorAgent
     }
-    $IsCursorRegex = $IsCursorAgent -or [regex]::IsMatch($Payload, '"cursor_version"\s*:\s*"[^"\s][^"]*"')
-    if ($IsCursorRegex) {
-        $cursorRootMatch = [regex]::Match($Payload, '"workspace_roots"\s*:\s*\[\s*"([^"]+)"')
-        if ($cursorRootMatch.Success) { return $cursorRootMatch.Groups[1].Value }
-    }
-    $match = [regex]::Match($Payload, '"cwd"\s*:\s*"([^"]+)"')
-    if ($match.Success) { return $match.Groups[1].Value }
-    foreach ($Name in @("workspacePaths", "workspace_roots")) {
-        $workspaceMatch = [regex]::Match($Payload, '"' + $Name + '"\s*:\s*\[\s*"([^"]+)"')
-        if ($workspaceMatch.Success) { return $workspaceMatch.Groups[1].Value }
-    }
-    return $null
 }
 
 function Resolve-AiMemoryCwd {
@@ -79,6 +111,50 @@ function Resolve-AiMemoryCwd {
         }
     }
     return $null
+}
+
+# The cwd a Codex tool event routes by. Codex 0.166+ reports a tool call's
+# working directory (the command's `workdir`) as the hook input's `cwd` and
+# runs the hook in the session's directory (openai/codex #57198, #57203). A
+# reported cwd in no repository and under no marker is not a project, so the
+# event routes by the hook's own location instead; a workdir inside a checkout
+# keeps its cwd. Mirrors `codex_session_cwd_for_tool` in hook.rs: the marker
+# walk stops at home inside it, and checks only the directory outside it.
+function Get-AiMemoryCodexToolCwd {
+    param([string] $Cwd)
+    if (-not $Cwd) { return $Cwd }
+    try { $Here = (Get-Location).Path } catch { return $Cwd }
+    if (-not $Here -or $Here -eq $Cwd) { return $Cwd }
+    # The nearest existing directory: a removed workdir still says where it was.
+    $Dir = $Cwd
+    while ($Dir -and -not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        $Parent = Split-Path $Dir -Parent
+        if (-not $Parent -or $Parent -eq $Dir) { $Dir = $null; break }
+        $Dir = $Parent
+    }
+    if (-not $Dir) { return $Here }
+    $Probe = $Dir
+    while ($Probe) {
+        if (Test-Path -LiteralPath (Join-Path $Probe ".git")) { return $Cwd }
+        $Parent = Split-Path $Probe -Parent
+        if (-not $Parent -or $Parent -eq $Probe) { break }
+        $Probe = $Parent
+    }
+    $UserHome = Get-AiMemoryUserHome
+    $InsideHome = $false
+    if ($UserHome) {
+        $UserHomePrefix = $UserHome.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
+        $InsideHome = ($Dir -eq $UserHome) -or $Dir.StartsWith($UserHomePrefix, [StringComparison]::OrdinalIgnoreCase)
+    }
+    $Walk = $Dir
+    while ($Walk) {
+        if (Test-Path -LiteralPath (Join-Path $Walk ".ai-memory.toml") -PathType Leaf) { return $Cwd }
+        if (-not $InsideHome -or $Walk -eq $UserHome) { break }
+        $Parent = Split-Path $Walk -Parent
+        if (-not $Parent -or $Parent -eq $Walk) { break }
+        $Walk = $Parent
+    }
+    return $Here
 }
 
 # $HOME (else USERPROFILE) without trailing separators, so the walks can
@@ -104,7 +180,7 @@ function Test-AiMemoryMarkerDeclaresSettings {
     }
     if ([regex]::IsMatch($text, '(?m)^\s*aliases\s*=')) { return $true }
     if ([regex]::IsMatch($text, '(?m)^[\s\uFEFF]*server\s*=')) { return $true }
-    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs")) {
+    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "extra_scopes", "include_extra_scopes", "attach_direct_launches", "lease_idle_secs")) {
         if ([regex]::IsMatch($text, "(?m)^\s*$key\s*=")) { return $true }
     }
     return $false
@@ -492,6 +568,8 @@ function Get-AiMemoryBriefingQuery {
     $budget = Get-AiMemoryTomlFlag -File $marker -Key "max_chars"
     $qs = "&briefing=$([uri]::EscapeDataString($briefing))"
     if ($budget) { $qs += "&briefing_budget=$([uri]::EscapeDataString($budget))" }
+    $includeExtra = Get-AiMemoryTomlFlag -File $marker -Key "include_extra_scopes"
+    if ($includeExtra) { $qs += "&briefing_extra_scopes=$([uri]::EscapeDataString($includeExtra))" }
     return $qs
 }
 
@@ -646,6 +724,7 @@ function Get-AiMemoryMarkerQuery {
     $identityStyle = $null
     $profileContribute = $null
     $profileConsume = $null
+    $extraScopes = $null
     $handoffValue = $null
     $recoveryValue = $null
     $aliases = $null
@@ -688,6 +767,11 @@ function Get-AiMemoryMarkerQuery {
         # what it stored.
         $profileContribute = ConvertTo-AiMemoryProfileFlag (Get-AiMemoryTomlFlag -File $marker -Key "contribute")
         $profileConsume = ConvertTo-AiMemoryProfileFlag (Get-AiMemoryTomlFlag -File $marker -Key "consume")
+        # `[recall] extra_scopes` (#2696): sent explicitly once a marker
+        # resolved, empty when the key is absent so removing it clears the
+        # stored list. The server parses, caps and authorizes each entry.
+        $extraScopes = Get-AiMemoryTomlFlag -File $marker -Key "extra_scopes"
+        if ($null -eq $extraScopes) { $extraScopes = "" }
         # The delivery key is independent in [handoff] and [recovery].
         $handoffRaw = Get-AiMemoryTomlScopedFlag -File $marker -Section "recovery" -Key "deliver_on_session_start" -Exclude
         if ($handoffRaw) { $handoffValue = ConvertTo-AiMemoryProfileFlag $handoffRaw }
@@ -726,6 +810,7 @@ function Get-AiMemoryMarkerQuery {
     if ($defaultGlobal) { $qs += "&default_global=$([uri]::EscapeDataString($defaultGlobal))" }
     if ($profileContribute) { $qs += "&profile_contribute=$([uri]::EscapeDataString($profileContribute))" }
     if ($profileConsume) { $qs += "&profile_consume=$([uri]::EscapeDataString($profileConsume))" }
+    if ($null -ne $extraScopes) { $qs += "&extra_scopes=$([uri]::EscapeDataString($extraScopes))" }
     if ($handoffValue) { $qs += "&handoff=$handoffValue" }
     if ($recoveryValue) { $qs += "&recovery=$recoveryValue" }
     return $qs
@@ -766,6 +851,27 @@ function Get-AiMemoryStoredToken {
 
 function Get-AiMemorySpoolDir {
     return (Join-Path (Get-AiMemoryStateDir) "hook-spool")
+}
+
+# The spool's documented file cap: at most 10,000 entries. `hook_spool.rs`
+# refuses a new event at the same cap for the native writer
+# (`MAX_SPOOL_FILES`), so the script writers have to enforce it too: a host
+# whose server stays unreachable otherwise grows this directory without bound.
+# Expiry is the drain's job, exactly as it is on the native path
+# (`hook_spool.rs` `MAX_AGE_MS`), so nothing here reaps an entry that is still
+# waiting to be delivered. Silent on purpose, like every other capture failure
+# path: a hook's stderr reaches the agent as noise.
+function Test-AiMemorySpoolRoom {
+    param([Parameter(Mandatory = $true)] [string] $Dir)
+    $cap = 10000
+    if ($env:AI_MEMORY_SPOOL_MAX_FILES) { $cap = [int] $env:AI_MEMORY_SPOOL_MAX_FILES }
+    # The extension re-check keeps an in-flight `*.json.tmp` out of the count,
+    # as `-Filter` alone can match 8.3 short names on Windows.
+    $files = @(
+        Get-ChildItem -LiteralPath $Dir -Filter "*.json" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -eq ".json" }
+    )
+    return ($files.Count -lt $cap)
 }
 
 # Best-effort chmod for the pwsh-on-Unix case: the shell and native writers
@@ -846,6 +952,7 @@ function Write-AiMemorySpoolEvent {
     try {
         $dir = Get-AiMemorySpoolDir
         New-AiMemoryPrivateDirectory -Path $dir
+        if (-not (Test-AiMemorySpoolRoom -Dir $dir)) { return }
         if (-not $script:AiMemorySpoolSeq) { $script:AiMemorySpoolSeq = 0 }
         $script:AiMemorySpoolSeq = $script:AiMemorySpoolSeq + 1
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -1218,6 +1325,12 @@ function Invoke-AiMemoryHook {
 
     $Server = if ($env:AI_MEMORY_HOOK_URL) { $env:AI_MEMORY_HOOK_URL } else { "http://127.0.0.1:49374" }
     $Payload = Read-AiMemoryStdin
+    if ($env:AI_MEMORY_INTERNAL_PROVIDER -ceq "cursor") {
+        if ($AntigravityStartOutput -or $GrokPostTool -or $CopilotCliSessionStartOutput -or $SessionStartEnvelope) {
+            Write-AiMemoryStdout "{}"
+        }
+        return
+    }
     if ($AntigravityStartOutput -and -not (Test-AiMemoryAntigravityStartBoundary -Payload $Payload -PreInvocation:$AntigravityPreInvocation)) {
         Write-AiMemoryStdout "{}"
         return
@@ -1254,6 +1367,9 @@ function Invoke-AiMemoryHook {
         return
     }
     $Cwd = Resolve-AiMemoryCwd -Payload $Payload -Agent $Agent
+    if ($Agent -eq "codex" -and ($Event -eq "pre-tool-use" -or $Event -eq "post-tool-use")) {
+        $Cwd = Get-AiMemoryCodexToolCwd -Cwd $Cwd
+    }
     if (Test-AiMemoryServerRouted -Cwd $Cwd) {
         if ($AntigravityStartOutput) { Write-AiMemoryStdout "{}" }
         return
@@ -1275,6 +1391,18 @@ function Invoke-AiMemoryHook {
     # for an explicit falsy value, as the native hook does.
     if ($env:AI_MEMORY_AUTO_HANDOFF -and $env:AI_MEMORY_AUTO_HANDOFF.Trim().ToLowerInvariant() -in @("0", "false", "no", "off")) {
         $QS += "&auto_handoff=0"
+    }
+    # Conversation lineage (#2702), validated like SessionLineage::parse: 1-128
+    # characters of A-Z a-z 0-9 . _ : - after trimming. Unset or blank sends
+    # nothing; an invalid value sends nothing and writes one stderr line that
+    # never echoes it, so the event itself is still delivered.
+    if ($env:AI_MEMORY_LINEAGE -and $env:AI_MEMORY_LINEAGE.Trim()) {
+        $Lineage = $env:AI_MEMORY_LINEAGE.Trim()
+        if ($Lineage.Length -le 128 -and $Lineage -cmatch '^[A-Za-z0-9._:-]+$') {
+            $QS += "&lineage=$([Uri]::EscapeDataString($Lineage))"
+        } else {
+            [Console]::Error.WriteLine("ai-memory hook: ignoring AI_MEMORY_LINEAGE ($([Text.Encoding]::UTF8.GetByteCount($env:AI_MEMORY_LINEAGE)) bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -")
+        }
     }
     $HookParsedPayload = $null
     $HookNativeSessionId = $null

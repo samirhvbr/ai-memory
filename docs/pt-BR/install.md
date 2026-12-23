@@ -20,7 +20,7 @@ Fedora RPM, app de barra de menus do macOS). Esta página cobre todo o resto:
 - [Aplicativo da barra de menus do macOS](#aplicativo-da-barra-de-menus-do-macos)
   (`.app` independente + LaunchAgent)
 - [Configurando outras CLIs de agentes](#configurando-outras-clis-de-agentes)
-  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed e receitas apenas com MCP para Warp, Kilo Code, Goose e OpenHuman)
+  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed e receitas apenas com MCP para Warp, Kilo Code, Goose e OpenHuman)
 - [Instalando hooks sem o Docker](#instalação-de-hooks-sem-o-docker)
   (instalador baseado em curl)
 - [Executando o ai-memory sem o Docker](#execução-do-ai-memory-sem-o-docker)
@@ -195,6 +195,13 @@ executa, em ordem, os comandos que uma instalação nativa de outra forma precis
    `config.toml` indicado e execute o setup novamente; atualize também um `server_url` explícito.
    O serviço em segundo plano do OpenCode também tem como padrão a porta 49374 e pode ser movido
    com `opencode service set port <free-port>`.
+   Quando esse servidor for baixar o modelo local de embedding na próxima
+   inicialização, o plano avisa: o modelo, o tamanho aproximado, de onde vem e para
+   onde vai, e que definir `embedding_provider = "none"` desativa o download. A linha
+   não aparece quando os embeddings estão desativados, outro provedor está
+   configurado, os arquivos já existem ou nenhuma inicialização do servidor ocorre em
+   seguida (um já responde, ou está em outra máquina). `ai-memory init` imprime o
+   mesmo aviso quando grava uma nova configuração.
 3. Para cada agente: `install-mcp --apply`, `install-hooks --apply` e
    `install-skills --scope global`. Sem `--agent`, o `setup` configura cada
    harness cujo armazenamento de sessões ou configuração MCP exista sob sua home, usando os
@@ -346,9 +353,9 @@ configure ai-memory@ai-memory`:
   `install-mcp`, `install-skills`) para adicioná-los de qualquer maneira.
 - Sessões sem pasta (um espaço de trabalho temporário no desktop sem pasta de projeto)
   não são capturadas através do plugin.
-- Onze eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+- Doze eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
   `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`,
-  `SessionEnd`, `SubagentStart` e `SubagentStop`. O Claude Code dispara
+  `Interrupt`, `SessionEnd`, `SubagentStart` e `SubagentStop`. O Claude Code dispara
   `PostToolUseFailure` *em vez de* `PostToolUse` quando uma ferramenta falha (saída
   diferente de zero, erro disparado, resultado de erro MCP). A observação registra
   `outcome: error` e o texto do erro, delimitado como qualquer trecho de ferramenta e
@@ -357,10 +364,24 @@ configure ai-memory@ai-memory`:
   dispara `StopFailure` *em vez de* `Stop` quando um erro de API encerra o turno (limite
   de taxa, saldo esgotado, servidor sobrecarregado); esse fim de turno é armazenado como
   `stop failure: <error>` com o erro e seus detalhes, e o texto de erro que o Claude Code
-  coloca em `last_assistant_message` nunca é capturado como resposta. Uma instalação feita
-  antes dessas correções tem nove ou dez eventos; reexecute
-  `ai-memory install-hooks --agent claude-code --apply` (ou `ai-memory setup`) para
-  adicionar os demais. O `ai-memory upgrade` atualiza os hooks da mesma forma.
+  coloca em `last_assistant_message` nunca é capturado como resposta. Ele dispara
+  `Interrupt` *em vez de* `Stop` quando o turno é interrompido, para o qual o `Stop` não
+  roda (Claude Code 2.1.335 e posterior); esse fim de turno é armazenado como
+  `interrupt` com o que o encerrou (`reason`) e quem o parou (`source`: `user`,
+  `session` ou `system`). Uma instalação feita antes dessas correções tem nove, dez ou
+  onze eventos; reexecute `ai-memory install-hooks --agent claude-code --apply` (ou
+  `ai-memory setup`) para adicionar os demais. O `ai-memory upgrade` atualiza os hooks
+  da mesma forma.
+  O `install-hooks` consulta `claude --version` antes e deixa o `Interrupt` fora dos
+  hooks de configuração para um Claude Code anterior à 2.1.335, que mostraria um aviso
+  de evento desconhecido a cada abertura; rodá-lo de novo depois de atualizar o Claude
+  Code adiciona o evento, e rodá-lo na versão antiga remove uma entrada `Interrupt` que
+  uma instalação anterior gravou (um hook seu para esse evento continua). Quando não
+  consegue executar o `claude` (dentro do contêiner do wrapper Docker, por exemplo),
+  ele grava o evento. O arquivo de hooks do plugin sempre o lista, porque um só
+  arquivo atende todas as versões do Claude Code; por isso o plugin do marketplace
+  ainda mostra esse aviso em um Claude Code anterior à 2.1.335: atualize o Claude Code
+  ou use o `install-hooks` no lugar do plugin.
 - O Factory Droid pode instalar este plugin por meio do seu fallback
   do marketplace do Claude. Seus eventos são gravados como `droid`, e quando os hooks de
   `install-hooks --agent droid` entregam o mesmo evento (`~/.factory/hooks.json`, ou
@@ -478,7 +499,7 @@ os navegadores reterão corretamente o cookie da sessão nesse caso.
 > agora, instale primeiro o cliente. No Windows, siga [docs/windows.md](windows.md) e
 > escolha o Cenário B, C ou D conforme use Docker Desktop, binário pré-compilado ou
 > compilação a partir do código-fonte. Nos demais sistemas, consulte
-> [Executando o ai-memory sem docker](#executando-o-ai-memory-sem-docker);
+> [Executando o ai-memory sem docker](#execução-do-ai-memory-sem-o-docker);
 > `mise use -g github:akitaonrails/ai-memory` cobre a maioria dos ambientes. Confirme
 > com `ai-memory --version` antes de continuar; se exibir "command not found", abra um
 > novo terminal para que a atualização do `PATH` entre em vigor.
@@ -668,6 +689,22 @@ ainda tem precedência; consulte
 [a referência do arquivo de marcador](marker-file.md#padrão-para-toda-a-instalação-sem-marcador).
 
 ---
+
+## Android (Termux, experimental)
+
+O release `linux-aarch64` usa a glibc, então não inicia no Android, cujo
+carregador é o bionic. Os releases também publicam
+`ai-memory-android-aarch64.tar.gz`, compilado com o Android NDK para
+`arm64-v8a` (API 30, Android 11 ou mais recente). Baixe-o com o arquivo
+`.sha256` da página do release, confira a soma e extraia-o num diretório
+próprio, como `~/.local/lib/ai-memory` no Termux; o pacote `hooks/` precisa
+ficar ao lado do binário.
+
+O `install.sh` vê o Termux como Linux e escolhe o tarball da glibc, e o
+`ai-memory upgrade` não tem asset para Android, então instale e atualize à mão.
+Esse build só foi verificado ao iniciar (`ai-memory --version`); conexões HTTPS,
+como um provedor de LLM ou o `mcp-bridge` para um servidor remoto, não foram
+testadas nele.
 
 ## Homebrew (macOS e Linux)
 
@@ -1047,7 +1084,8 @@ HTTP de 10 MiB. Prompts do usuário e resumos pós-compactação retêm até 16 
 notificações e trechos de ferramentas retêm até 2 KB. Comandos nativos `ai-memory hook`
 truncam esses campos com segurança para UTF-8 antes de entrarem no spool local
 ou na rede. O servidor repete os limites específicos por evento para todas as integrações,
-incluindo clientes em script e gerados, aplicando em seguida um teto final de 16 KiB após
+incluindo clientes em script e gerados, mantendo o início e o fim de um prompt de usuário
+acima do limite como os hooks nativos fazem, aplicando em seguida um teto final de 16 KiB após
 a higienização antes que qualquer observação alcance o SQLite ou FTS. Comandos de hook nativos
 invocam o binário instalado diretamente, portanto atualizar esse binário é suficiente para
 receber o limite do lado do cliente.
@@ -1152,6 +1190,7 @@ dupla**: ative primeiro no servidor e depois no cliente:
    ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
+   ai-memory install-hooks --agent omp --capture-assistant --apply
    ```
 
 O cliente higieniza (padrões embutidos) e trunca o trecho antes que ele
@@ -1161,8 +1200,8 @@ permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` pr
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
 --apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
 nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
-sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`) e Pi
-(`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
+sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`), Junie,
+OMP (`--agent omp`) e Pi (`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
 compatibilidade. O Pi e o Antigravity CLI obtêm a resposta de forma diferente dos demais —
 o Pi não tem um campo bruto do assistente, então sua extensão lê a mensagem final
 `role: "assistant"` da sessão salva e a envia via pipe pelo binário nativo `ai-memory hook`
@@ -1555,6 +1594,12 @@ antigravity-cli` configura cinco de seus
   `Stop`, para que o checkpoint os inclua. Um loop cancelado, com falha ou
   com limite de orçamento atingido não é um checkpoint.
 
+Todo evento é registrado no projeto da primeira entrada não vazia de
+`workspacePaths`. O `cwd` do payload é o diretório padrão de comandos do
+agente, e uma chamada de ferramenta sobre um arquivo fora do repositório o move
+para o diretório desse arquivo, então o `cwd` só é usado quando
+`workspacePaths` não indica nenhum diretório (#2888).
+
 Instalações globais da CLI também configuram o observador de tokens `statusLine` em
 `~/.gemini/antigravity-cli/settings.json`. O Antigravity inicia o observador por
 meio de `cmd.exe` no Windows e `sh` no macOS e Linux. O observador usa o mesmo
@@ -1780,7 +1825,7 @@ Bob não possui um evento real de fim de sessão. Use `ai-memory finalize-sessio
 ibm-bob` após o turno final quando precisar do resumo e do handoff imediatamente.
 A retomada gerenciada com `ai-memory run ibm-bob` não é compatível porque Bob não
 documenta um armazenamento de transcrição nativo estável. Consulte [os detalhes
-de MCP e hooks do IBM Bob](mcp-install.md#ibm-bob).
+de MCP e hooks do IBM Bob](../mcp-install.md#ibm-bob).
 
 ### Qwen Code
 
@@ -1828,7 +1873,7 @@ real, portanto `finalize-session` não é necessário.
 A retomada gerenciada com `ai-memory run qwen` não é compatível porque Qwen
 não documenta um armazenamento de transcrição nativo estável. Inicie uma nova sessão do Qwen
 após a instalação para que ele recarregue `settings.json`. Consulte [os detalhes
-de MCP e hooks do Qwen Code](mcp-install.md#qwen-code).
+de MCP e hooks do Qwen Code](../mcp-install.md#qwen-code).
 
 ### Qoder
 
@@ -1859,7 +1904,80 @@ os ativos compartilhados `~/.agents/skills` / `AGENTS.md` quando Qoder detém es
 compartilhados. Reinicie Qoder após alterar os hooks. A execução gerenciada com `ai-memory run qoder` e
 o backfill de transcrição nativa não são oferecidos porque Qoder não documenta um
 contrato estável de armazenamento de transcrições. Consulte [as notas detalhadas
-de MCP e hooks](mcp-install.md#qoder).
+de MCP e hooks](../mcp-install.md#qoder).
+
+### MiniMax Code
+
+O MiniMax Code (`mcode`, alias `minimax-code`) guarda o `mcp.json` do usuário e
+os plugins locais no seu diretório de dados, `$MINIMAX_DATA_DIR` ou
+`~/.minimax`. Instale MCP, hooks e skills juntos:
+
+```bash
+ai-memory install-mcp --client mcode --apply \
+    --server-url "https://memory.example/mcp" \
+    --auth-token "$TOKEN"
+ai-memory install-hooks --agent mcode --apply \
+    --server-url "https://memory.example" \
+    --auth-token "$TOKEN"
+ai-memory install-skills --scope global --agent agents
+```
+
+A entrada MCP segue o formato do Claude Code (`type: "http"`, `url` e
+`headers` opcional) no mapa `mcpServers` da raiz de `<data dir>/mcp.json`, que
+o TUI, o `mcode exec` e o `mcode acp` leem. Uma instalação com arquivo de token
+grava uma entrada stdio `ai-memory mcp-bridge --no-session-id`, e o bearer
+nunca entra no `mcp.json`. O mcode não repassa um id de sessão ao MCP, então
+passe `workspace` e `project` explícitos nas chamadas com escopo de projeto.
+
+Os hooks são um plugin local. O `--apply` grava
+`<data dir>/plugins/ai-memory/.claude-plugin/plugin.json` (o manifesto) e
+mescla as entradas do ai-memory em `hooks/hooks.json` ao lado dele, mantendo
+qualquer outro hook do arquivo. Quando uma nova execução muda um dos dois
+arquivos, a cópia anterior vai para `backups/mcode-plugin/` no data dir do
+próprio ai-memory, e não para dentro do plugin, então o `uninstall` ainda
+consegue remover o diretório inteiro. O mcode descobre e habilita um plugin local
+sozinho, sem `mcode plugin enable`, e carrega os hooks no TUI, no `mcode exec`
+e no `mcode acp`; `mcode plugin list` o mostra como `ai-memory@local`. Cada
+entrada roda o comando nativo `ai-memory hook --event … --agent mcode` com
+matcher vazio e `timeout` de 10 segundos; o mcode descarta um handler cujo
+timeout não seja um inteiro de 1 a 10. São nove eventos: `SessionStart`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`,
+`SessionEnd`, `SubagentStart` e `SubagentStop`. O hook roda com o ambiente
+limpo, então o bearer vem do arquivo de token no data dir, nunca do shell.
+
+O mcode envia payloads no formato do Claude Code. Ele renomeia `bash`, `read`,
+`write`, `edit` e `task` para `Bash`, `Read`, `Write`, `Edit` e `Agent` quando a
+entrada cabe no schema do Claude Code e mantém o nome nativo em minúsculas nos
+demais casos (`read` e `write` usam `path`). As exclusões de captura leem as
+duas grafias, além de `grep` e `glob`. Com `[capture] ignore_paths` ativo,
+`task_output` e `run_code` ficam só com metadados, porque ambos podem devolver
+um arquivo que a política esconde. O TUI e o `mcode exec` usam por padrão o
+Programmatic Tool Calling, em que o modelo escreve um programa `run_code` que
+chama as outras ferramentas. O mcode dispara `PreToolUse` para o `run_code` e
+`PreToolUse`/`PostToolUse` para cada chamada do programa, com os nomes do
+Claude Code, então as exclusões valem também para essas chamadas.
+
+O hook `SessionStart` imprime o handoff da sessão anterior, que o mcode
+acrescenta à sessão. Sem nada a entregar, `SessionStart` e `UserPromptSubmit`
+não imprimem nada. Quando um evento omite `cwd`, o hook usa apenas o
+`MINIMAX_PROJECT_DIR` exportado pelo mcode.
+
+**O mcode só dispara `SessionEnd` quando uma sessão é arquivada, ou depois de
+30 minutos ociosa num processo que continua rodando.** Uma execução de
+`mcode exec` e um `session/close` do ACP terminam sem ele. Feche uma sessão
+encerrada com `ai-memory finalize-session --agent mcode`, que grava a página de
+resumo e passa o bastão para a próxima sessão.
+
+O mcode lê `CLAUDE.md` e depois `AGENTS.md`, e carrega Agent Skills do
+`~/.agents/skills` e do `.agents/skills` compartilhados. O `ai-memory setup`
+configura o mcode quando o diretório de dados existe, `backup-agents` preserva
+`mcp.json`, `plugins/` e os ativos compartilhados, e o `ai-memory uninstall`
+remove a entrada MCP e o diretório `<data dir>/plugins/ai-memory` quando ele
+pertence exclusivamente ao ai-memory (ou apenas as entradas do ai-memory quando
+há hooks de terceiros no arquivo). Não há adaptador `ai-memory run mcode` nem
+backfill de transcrição. Abra uma nova sessão do mcode depois de instalar para
+que ele carregue o plugin. Consulte [os detalhes de MCP e hooks do MiniMax
+Code](../mcp-install.md#minimax-code).
 
 ### Kiro CLI
 
@@ -2067,15 +2185,15 @@ ai-memory install-hooks --agent copilot-cli --apply \
     --auth-token "$TOKEN"
 ```
 
-Consulte [o guia de MCP](mcp-install.md#github-copilot-cli) para a entrada exata e
+Consulte [o guia de MCP](../mcp-install.md#github-copilot-cli) para a entrada exata e
 as alternativas `.mcp.json` / `.github/mcp.json` no nível do projeto.
 
 Os eventos são configurados com nomes em PascalCase (`SessionStart`,
 `PreToolUse`, …), o que faz o Copilot enviar a carga útil snake_case compatível com
 o VS Code/Claude (`session_id`, `cwd`, `tool_name`, `tool_input`,
 `tool_result`), portanto a extração existente do ai-memory se aplica e comandos nativos
-impõem `[capture] ignore_paths`. Dez eventos estão conectados, os mesmos do
-Claude Code, incluindo `PostToolUseFailure`, que o Copilot dispara em vez de
+impõem `[capture] ignore_paths`. Dez eventos estão conectados (os doze do
+Claude Code menos `StopFailure` e `Interrupt`), incluindo `PostToolUseFailure`, que o Copilot dispara em vez de
 `PostToolUse` quando uma ferramenta falha. As entradas ficam diretamente em cada array de eventos sem `matcher`: o Copilot
 rejeita `matcher` em `SessionStart`, `Stop`, `SessionEnd` e nos eventos de
 subagente, e omiti-lo em outros lugares significa "todas as invocações". A saída da ferramenta é
@@ -2263,6 +2381,30 @@ a documentação de hooks do CodeBuddy e as cargas úteis relatadas na v2.164 at
 v2.167; os mantenedores ainda não a executaram de ponta a ponta. Inicie uma nova
 sessão do CodeBuddy após a instalação para que ele carregue os hooks.
 
+### Junie CLI
+
+O **JetBrains Junie CLI** (`junie`, alias `junie-cli`) respeita `JUNIE_HOME`
+(padrão `~/.junie`). Os hooks vivem em `$JUNIE_HOME/config.json` (o Junie
+ignora hooks em `.junie/config.json` do projeto por segurança), o MCP em
+`$JUNIE_HOME/mcp/mcp.json` (`url` + `headers` sem o campo `"type"` para HTTP) e
+as skills em `$JUNIE_HOME/skills` (global) ou `.junie/skills` (projeto):
+
+```bash
+ai-memory setup --agents junie
+# ou separadamente:
+ai-memory install-hooks --agent junie --apply
+ai-memory install-mcp --client junie --apply
+ai-memory install-skills --scope global --agent junie
+```
+
+Como o Junie executa `SessionStart` em background e ignora seu `stdout`, o
+`ai-memory` entrega handoffs pendentes, project briefs e recaps (`reload
+context`) via `UserPromptSubmit` (`hookSpecificOutput.additionalContext`) nas
+sessões TUI interativas. Em execuções headless (`--task` ou uma tarefa posicional) ou ACP, use a tool MCP
+`memory_handoff_accept`. Edições em `$JUNIE_HOME/config.json` são recarregadas
+automaticamente. O Junie também é suportado por `ai-memory run junie`,
+`uninstall` e `backup-agents`/`restore-agents`.
+
 ### WorkBuddy
 
 O WorkBuddy (`workbuddy`), o agente de código da Tencent, lê os hooks de ciclo
@@ -2376,8 +2518,12 @@ ai-memory finalize-session --agent hermes --session-id <id>
 ```
 
 O Hermes relata o diretório do seu próprio processo como o `cwd` da carga útil; para um gateway,
-isso é onde quer que o gateway tenha iniciado. O hook roteia por `TERMINAL_CWD`
-em vez disso, a variável pela qual o Hermes exporta `terminal.cwd`, quando ela indica um
+isso é onde quer que o gateway tenha iniciado. Dentro de um gateway, o hook lê
+(somente leitura, até 100 ms) o diretório que o Hermes registrou para aquela sessão
+no `state.db` do perfil e roteia por ele. Se não houver um diretório registrado que
+exista nesta máquina, se ele for só o home do usuário, o home do Hermes ou a raiz do
+sistema de arquivos, ou se o banco tiver outro formato, o hook roteia por `TERMINAL_CWD`,
+a variável pela qual o Hermes exporta `terminal.cwd`, quando ela indica um
 diretório absoluto existente. Um gateway multiplexador atende a todos os perfis a partir
 do processo do perfil padrão e exporta apenas o `terminal.cwd` do perfil
 padrão, de modo que dentro de um gateway a variável é usada apenas para eventos que o
@@ -2402,6 +2548,12 @@ diretório do processo e, sob `capture_mode = allowlist`, é capturado apenas se
 esse diretório contiver um marcador. Consulte [marker-file.md](marker-file.md) para as
 regras de roteamento.
 
+Quando o Hermes roda em um contêiner sem o binário `ai-memory`, use o
+[plugin provedor de memória](../../companions/ai-memory-hermes/README.md) do próprio
+projeto em vez destes hooks. Ele precisa apenas de acesso HTTP ao servidor e é instalado
+a partir deste repositório até a primeira versão no PyPI. Use um dos dois, porque juntos
+eles capturam cada prompt duas vezes.
+
 O provedor de memória da comunidade [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 também envia prompts e encerramentos de sessão e assume o handoff.
 Quando ele está instalado em `$HERMES_HOME/plugins/ai-memory`, `install-hooks` e
@@ -2414,7 +2566,7 @@ sob o `HERMES_HOME` de um perfil é visto apenas quando o comando é executado c
 `HERMES_HOME`. Ajuste o bloco colado manualmente em qualquer um dos casos.
 
 Para MCP, `ai-memory install-mcp --client hermes` imprime uma entrada `mcp_servers:`
-para o mesmo arquivo (consulte [mcp-install.md](mcp-install.md#hermes-agent)). O Hermes
+para o mesmo arquivo (consulte [mcp-install.md](../mcp-install.md#hermes-agent)). O Hermes
 não lê instruções de servidores MCP, portanto instale também as skills:
 `ai-memory install-skills --scope global --agent hermes` as grava no diretório
 `skills/` da home do Hermes (`$HERMES_HOME`, ou `%LOCALAPPDATA%\hermes` no
@@ -2639,15 +2791,17 @@ uniões para `"type": "integer"` mais `nullable: true` para todos os clientes, o
 de qualquer forma. O Gemini CLI e o Antigravity CLI normalizam esquemas no lado do cliente e
 não necessitam de nenhum dos dois.
 
-**Em limites rígidos de contexto, selecione o perfil compacto `core` de 8 ferramentas MCP.**
+**Em limites rígidos de contexto, selecione o perfil compacto `core` de 12 ferramentas MCP.**
 O `/mcp` padrão expõe todas as 27 ferramentas. Passe `--tool-profile core` em
 `ai-memory install-mcp` (que anexa `?profile=core` às URLs HTTP, combina com
 `?flavor=` e passa `--profile core` nas entradas `mcp-bridge`), execute
 `ai-memory mcp-bridge --profile core` ou fixe o piso global do servidor com
 `ai-memory serve --mcp-tool-profile core`. O perfil `core` lista e permite
 somente `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
-`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept` e
-`memory_feedback`; chamar qualquer outra ferramenta ou passar um valor
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`,
+`memory_feedback`, `memory_message_list`, `memory_message_pop`,
+`memory_message_send` e `memory_message_cancel`; chamar qualquer outra
+ferramenta ou passar um valor
 desconhecido em `?profile=` falha de forma fechada com JSON-RPC `-32602`.
 
 ### Oh My Pi / OMP
@@ -2669,6 +2823,16 @@ Reinicie o OMP após instalar ou alterar a extensão; extensões são
 carregadas na inicialização. A CLI do ai-memory aceita `--client omp` (ou
 `--client oh-my-pi`) para MCP e `--agent omp` (ou `--agent oh-my-pi`)
 para hooks; ambos visam a superfície nativa de integração `.omp` do OMP.
+
+Para capturar um trecho higienizado da resposta final do agente principal,
+ative `capture_assistant = true` no servidor, reinicie-o, execute
+`ai-memory install-hooks --agent omp --capture-assistant --apply` e reinicie o
+OMP. A extensão usa apenas o texto visível de um `message_end` novo e
+concluído, nunca o histórico repetido em `agent_end.messages`. Ela envia esse
+texto ao hook nativo, que o higieniza antes do spool ou da transmissão. Sem a
+opção, sem uma resposta elegível ou sem o executável nativo, a extensão envia
+apenas os metadados do Stop. Veja acima a dupla opção e as notas de
+privacidade.
 
 O OMP executa subagentes (a ferramenta task, eval `agent()`, clones `/tan`) dentro do seu
 próprio processo e carrega a extensão em cada um. A extensão lê o
@@ -2853,7 +3017,7 @@ do docker não remapeia UIDs.
 
 ### Outros clientes MCP
 
-Consulte [**`docs/mcp-install.md`**](mcp-install.md) para o caminho do arquivo de
+Consulte [**`docs/mcp-install.md`**](../mcp-install.md) para o caminho do arquivo de
 configuração MCP por cliente e o snippet, ou execute diretamente via:
 
 ```bash
@@ -2946,7 +3110,7 @@ docker run --rm akitaonrails/ai-memory:latest \
     --server-url "http://homelab:49374/mcp"
 ```
 
-Cursor, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code e OpenClaw oferecem suporte a ambos
+Cursor, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code e OpenClaw oferecem suporte a ambos
 `install-mcp` e `install-hooks`. O `install-mcp --client grok` do Grok grava
 `$GROK_HOME/config.toml` (padrão `~/.grok/config.toml`); seus hooks ficam sob
 `$GROK_HOME/hooks` (padrão `~/.grok/hooks`). O `install-hooks --agent grok`
@@ -3291,6 +3455,11 @@ O subcomando `serve` também aceita:
 | `--web-slug /web` | `AI_MEMORY_WEB_SLUG` | Onde a UI web é montada dentro do base-path. Padrão `/web`; defina como `/` para montar a UI na raiz do base-path. |
 | `--web-ui-dir <path>` | `AI_MEMORY_WEB_UI_DIR` | Serve uma SPA personalizada de `<path>` em vez do navegador integrado. O ai-memory injeta `<base href>` e `<meta name="ai-memory-base-path">` para que a SPA possa construir URLs relativas e chamadas de API sob o prefixo configurado. |
 | `--cors-allow-origin <origin>` | `AI_MEMORY_CORS_ALLOW_ORIGINS` (CSV) | Permite que as origens listadas chamem `/api/v1`. A camada é delimitada apenas a essa rota; `/mcp`, `/hook`, `/admin` e `/web` permanecem bloqueados por origem. |
+| `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Serve as rotas `/management/v1` de inspeção de sessões e de purga de sessões próprias a usuários autenticados no navegador. Desativado por padrão; exige `--transport http`. Consulte [`docs/session-management.md`](session-management.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Permite que usuários autenticados no navegador emitam e revoguem suas próprias chaves de API `aim_` em `/management/v1/credentials`. Desativado por padrão; exige `--transport http`. Consulte [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-management-ui` | `AI_MEMORY_ENABLE_MANAGEMENT_UI=true` | Serve o console de gerenciamento renderizado no servidor em `/manage`. Precisa de um build com a feature `management-ui`, então a flag não existe em um build padrão. Consulte [`docs/management-ui.md`](management-ui.md). |
+| `--allow-insecure-no-auth` | _(somente flag)_ | PERIGOSO: permite HTTP sem autenticação em um bind fora do loopback. Prefira `AI_MEMORY_AUTH_TOKEN` ou um bind de loopback. Consulte [Operando sem autenticação](#operando-sem-autenticação). |
+| `--allow-insecure-human-auth` | `AI_MEMORY_ALLOW_INSECURE_HUMAN_AUTH=true` | PERIGOSO: permite login humano por HTTP puro em um bind fora do loopback, então senhas, credenciais Bearer e de API, cookies de sessão e dados de memória podem ser interceptados no caminho. Consulte [Bootstrap e recuperação de senha humana](#bootstrap-e-recuperação-de-senha-humana). |
 | _(config only)_ | `AI_MEMORY_HOOK_RATE_PER_SEC`, `AI_MEMORY_HOOK_RATE_BURST` | Token bucket opcional de ingestão de hook por ator/sessão. Taxa não definida/`0` o desativa; o burst tem como padrão a taxa (mínimo de um token quando ativado). |
 
 No macOS, consulte [`docs/macos.md`](macos.md); use o arquivo compactado correspondente à sua
@@ -3347,6 +3516,8 @@ O ai-memory opera em três níveis de intensidade:
 | **+ Reutilização de credenciais Codex** | Os mesmos recursos de LLM usando o login pertencente à CLI do Codex sem copiar ou deter seu token de atualização | `AI_MEMORY_LLM_PROVIDER=codex` + uma CLI do Codex autenticada | Usa sua assinatura do ChatGPT |
 | **+ GitHub Copilot** | Os mesmos recursos de LLM usando uma assinatura do GitHub Copilot | `AI_MEMORY_LLM_PROVIDER=copilot` + `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN` | Usa sua assinatura do Copilot |
 | **+ Assinatura Cursor** | Os mesmos recursos de LLM usando a CLI do Cursor Agent conectada. Somente leitura `--mode ask`; não passa `--yolo` | `AI_MEMORY_LLM_PROVIDER=cursor` + `agent` no `PATH` (ou `AI_MEMORY_CURSOR_AGENT`) | Usa sua assinatura do Cursor |
+| **+ Créditos Google Cloud** | Os mesmos recursos de LLM com Gemini pelo Vertex AI, cobrados em um projeto do Google Cloud para que os créditos do Cloud o paguem | `AI_MEMORY_LLM_PROVIDER=vertex` + `gcloud auth application-default login` (ou `GOOGLE_APPLICATION_CREDENTIALS`) + `GOOGLE_CLOUD_PROJECT` | Cobrado no seu projeto do Google Cloud |
+| **+ Créditos AWS** | Os mesmos recursos de LLM com qualquer modelo de chat do Bedrock (Claude, Nova, Llama, Mistral, …), cobrados em uma conta AWS para que os créditos da AWS o paguem | `AI_MEMORY_LLM_PROVIDER=bedrock` + `AWS_BEARER_TOKEN_BEDROCK` (uma chave de API do Bedrock) + `AWS_REGION` | Cobrado na sua conta AWS |
 | **+ Reranking por LLM** | No máximo uma passada de relevância sobre até 30 candidatos delimitados de busca de projeto/escopos; a ordem normal é preservada em respostas inválidas, falhas, com tempo limite esgotado ou saturação de concorrência | `AI_MEMORY_RERANKER=llm` + qualquer provedor LLM configurado | Uma chamada de LLM por consulta elegível, no máximo quatro simultaneamente |
 | **+ Recuperação híbrida** | Adiciona similaridade de cosseno vetorial ao RRF de FTS5 + entidade + grafo. Melhor recall em consultas parafraseadas | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `OPENAI_API_KEY` (ou `EMBEDDING_API_KEY`) | ~$0.0001 / página no backfill |
 
@@ -3364,10 +3535,11 @@ Se você definir apenas o provedor, o ai-memory escolhe um padrão sensato:
 | `AI_MEMORY_LLM_PROVIDER=copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat. O ai-memory armazena um token de usuário do GitHub em `<data_dir>/auth.json`, troca-o por um token de API de curta duração do Copilot e o renova antes de expirar. |
 | `AI_MEMORY_LLM_PROVIDER=cursor` | `cursor-grok-4.6-high` | Assinatura Cursor via `agent --print --mode ask --trust`. Sem chave de API e sem `--yolo`. Este id é "Grok 4.6" em `agent --list-models`. Substitua o binário com `AI_MEMORY_CURSOR_AGENT`. Qualquer outro id dessa lista funciona como `AI_MEMORY_LLM_MODEL`. |
 | `AI_MEMORY_LLM_PROVIDER=gemini` | `gemini-3.5-flash` | Opção hospedada do Google com um nível gratuito generoso. O ai-memory desativa o raciocínio dinâmico padrão do Gemini 3.5 Flash para que tokens de pensamento ocultos não truncem JSON estrito. Defina `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`). |
+| `AI_MEMORY_LLM_PROVIDER=vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini pelo Vertex AI, cobrados em um projeto do Google Cloud (os créditos do Cloud se aplicam; não cobrem o AI Studio). Autentica com `gcloud auth application-default login` ou uma chave de conta de serviço em `GOOGLE_APPLICATION_CREDENTIALS`. `GOOGLE_CLOUD_PROJECT` escolhe o projeto e `GOOGLE_CLOUD_LOCATION` a região (padrão `global`). Veja [Provedores de LLM](llm-providers.md). |
+| `AI_MEMORY_LLM_PROVIDER=bedrock` | `global.openai.gpt-6-luna` | Amazon Bedrock pela API Converse, cobrado em uma conta AWS. O GPT-6 Luna por seu perfil de inferência global é o padrão de baixo custo; qualquer modelo Converse ou perfil de inferência funciona como `AI_MEMORY_LLM_MODEL`, como `global.anthropic.claude-haiku-5-5`. Autentica com uma chave de API do Bedrock em `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` escolhe a região. Veja [Provedores de LLM](llm-providers.md). |
 | `AI_MEMORY_LLM_PROVIDER=opencode` | `mimo-v2.6-flash` | API em nuvem do [OpenCode](https://opencode.ai). O padrão é o endpoint **Go**, `opencode.ai/zen/go/v1`, um subconjunto de modelos otimizado para custos. Modelos Responses publicados, incluindo GPT-5.6 Luna e GPT-6 Luna, usam `/responses`; modelos Claude e Qwen Messages compatíveis usam `/messages`. MiniMax M3/M2.7 e Qwen3.8 Max usam Messages no Go e Chat Completions no Zen; modelos Go Muse Contributor usam Responses. Alterar a URL base seleciona novamente o transporte e preserva as configurações da requisição. Consulte as tabelas de endpoints do [Go](https://opencode.ai/docs/go/#endpoints) e [Zen](https://opencode.ai/docs/zen/#endpoints). Para o catálogo completo do **Zen**, defina `AI_MEMORY_LLM_BASE_URL=https://opencode.ai/zen/v1` mais um `AI_MEMORY_LLM_MODEL` dele, como `claude-sonnet-5-5`; o id do modelo padrão é o do Go. As requisições identificam o ai-memory por versão e reutilizam um cabeçalho de sessão em tentativas relacionadas. Ambos os endpoints aceitam `OPENCODE_API_KEY` (chave de `opencode.ai/auth`). Alias: `opencode-zen` (histórico); ele seleciona o Go como os outros, e o endpoint é escolhido pela URL base, não pelo alias, sem troca automática de produto de faturamento. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` | `text-embedding-3-small` (1536-dim) | 5× mais econômico do que `-3-large` com perda marginal de recall. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://openrouter.ai/api/v1` | `openai/text-embedding-3-small` via [OpenRouter](https://openrouter.ai) | Usa `EMBEDDING_API_KEY`, caso contrário reutiliza `LLM_API_KEY` ou `OPENAI_API_KEY`, com o cliente de embedding compatível com a OpenAI. |
-| `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://api.orcarouter.ai/v1` | `openai/text-embedding-3-small` via [OrcaRouter](https://www.orcarouter.ai) | Usa `EMBEDDING_API_KEY`, caso contrário reutiliza `LLM_API_KEY`, com o cliente de embedding compatível com a OpenAI. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=voyage` | `voyage-3` (1024-dim) | Recomendação atual de uso geral da Voyage. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=google` / `gemini` | `gemini-embedding-001` (768-dim) | Embeddings hospedados pelo Google via `embedContent`. Defina `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`). |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai-compat` | sem padrão; defina o modelo, dimensão e base URL explicitamente | Mecanismos auto-hospedados (Ollama, LM Studio, vLLM). Sem chave por padrão; `EMBEDDING_API_KEY`, ou `LLM_API_KEY`, é enviada como um token bearer quando presente (gateways). Exemplo: `AI_MEMORY_EMBEDDING_BASE_URL=http://localhost:11434/v1`, `AI_MEMORY_EMBEDDING_MODEL=nomic-embed-text`, `AI_MEMORY_EMBEDDING_DIM=768`. Mudar uma configuração existente de `openai`+base-URL para `openai-compat` altera a tripla `{provider, model, dim}` armazenada, portanto execute `ai-memory embed --force` para recriar os embeddings. Modelos assimétricos exigem `AI_MEMORY_EMBEDDING_QUERY_PREFIX` / `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX`, por exemplo, `nvidia/Nemotron-3-Embed-1B-BF16` espera `query: ` / `passage: `. Consulte [`docs/llm-providers.md`](llm-providers.md) para isso e para Qwen3-Embedding/E5 com ajuste de instruções, que necessitam de um formato diferente (somente consulta). |
@@ -3612,141 +3784,22 @@ aceitam esses campos (Haiku 4.5 os omite porque os rejeita, enquanto Haiku
 5.5 os recebe; Fable 5 / Mythos 5 / Mythos Preview / Opus 5.5 omitem
 `thinking: disabled` porque esses modelos o rejeitam, e Sonnet 5.5, que
 o rejeita também, recebe `thinking: between_tools` para `none`). `ultra` e `persistent` se ajustam a `max` em hosts no estilo
-OpenAI. Gemini e Copilot ignoram a chave.
+OpenAI. Gemini e Vertex mapeiam a chave para `generationConfig.thinkingConfig`:
+`thinkingLevel` em modelos Gemini 3 e Gemini 4 (limitado aos níveis publicados
+por modelo, como `LOW`/`MEDIUM`/`HIGH`/`XHIGH` em `gemini-4-hydrogen` e
+`gemini-4-neon`, sem enviar `MINIMAL` onde não é aceito) e `thinkingBudget` em
+modelos Gemini 2.5 (`0` para `none` em Flash/Flash-Lite, `1024`/`8192`/`24576`
+nos demais casos); deixá-la indefinida mantém `thinkingBudget: 0` em 2.5/3.5/3.8
+Flash não-lite e omite `thinkingConfig` nos demais. Copilot e Cursor ignoram a chave.
 
-[Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) usa o
-mesmo provedor; nenhum provedor de ai-memory específico do Atlas é necessário. Passe sua chave de API
-por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.atlascloud.ai/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.5-flash
--e LLM_API_KEY="$ATLASCLOUD_API_KEY"
-```
-
-Substitua o modelo por outro id de modelo atual do Atlas quando necessário. O ai-memory
-não seleciona um padrão para endpoints de compatibilidade hospedados.
-
-[OrcaRouter](https://www.orcarouter.ai) usa o mesmo provedor; nenhum
-provedor de ai-memory específico do OrcaRouter é necessário. Passe sua chave de API por meio da
-credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.orcarouter.ai/v1
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o
--e LLM_API_KEY=sk-orca-...
-```
-
-Substitua o modelo por outro id de modelo atual do OrcaRouter (mesmo
-formato `provider/model` do OpenRouter, por exemplo `anthropic/claude-sonnet-4.6` ou
-`deepseek/deepseek-v4-flash`) quando necessário.
-
-[Cheaper Inference](https://cheaperinference.com) é um gateway de LLM compatível
-com a OpenAI que anuncia modelos abaixo da tabela de preços de cada laboratório. Ele usa
-o mesmo provedor; nenhum provedor dedicado do ai-memory é necessário.
-Passe sua chave de API por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.cheaperinference.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.4-mini
--e LLM_API_KEY=ci_live_...
-```
-
-Ids de modelo são simples, sem um prefixo `provider/`. Substitua o modelo por
-outro id de modelo atual do Cheaper Inference (por exemplo `claude-haiku-4.5` ou
-`deepseek-v4-flash`) quando necessário. O Cheaper Inference serve apenas modelos de chat
-e não possui endpoint de embeddings; configure embeddings separadamente.
-
-O [API Route](https://www.api-route.com/) também usa o provedor `openai-compat`
-existente. Forneça uma chave do API Route e um ID de modelo do seu
-[catálogo atual](https://www.api-route.com/pricing):
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://global.api-route.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.5
--e LLM_API_KEY="$API_ROUTE_API_KEY"
-```
-
-Substitua `gpt-5.5` pelo ID exato do modelo que você pretende usar. Como em outros
-endpoints de compatibilidade hospedados, nenhum provedor dedicado do ai-memory é necessário.
-Configure embeddings separadamente se o modelo escolhido do API Route não
-fornecer um endpoint de embeddings compatível com a OpenAI.
-
-O [FutureInfra](https://futureinfra.ai/ai/) é um roteador de API de IA compatível
-com a OpenAI e usa o mesmo provedor; nenhum provedor dedicado do ai-memory é necessário.
-Sua base compatível com a OpenAI é `https://futureinfra.ai/v1/ai`. Esse caminho não
-termina em um segmento de versão, portanto passe a URL completa do Chat Completions (o ai-memory
-usa uma URL base que já termina em `/chat/completions` como está). Passe sua chave
-de API por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://futureinfra.ai/v1/ai/chat/completions
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o-mini
--e LLM_API_KEY="$FUTUREINFRA_API_KEY"
-```
-
-Ids de modelo usam o formato `provider/model`, por exemplo `anthropic/claude-sonnet-4` ou
-`deepseek/deepseek-chat`; `GET https://futureinfra.ai/v1/ai/models` lista os
-ids atuais. Chaves são criadas no
-[console do FutureInfra](https://futureinfra.ai/console/?screen=ai-router). Este
-exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [Standard Compute](https://standardcompute.com) é um gateway de LLM compatível
-com a OpenAI e também usa o provedor `openai-compat` existente. Informe uma
-chave de API do Standard Compute:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
--e AI_MEMORY_LLM_MODEL=standardcompute
--e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
-```
-
-O id de modelo `standardcompute` é roteado: cada requisição segue para um modelo
-capaz dentre os que você habilitou. Para fixar um modelo específico, use um id de
-`GET https://api.stdcmpt.com/v1/models`. Consulte a
-[documentação do Standard Compute](https://docs.standardcompute.com) para detalhes.
-Este exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [LLMTR](https://llmtr.com) é um gateway pré-pago de LLM compatível com a OpenAI
-e também usa o provedor `openai-compat` existente. Crie uma chave em
-https://llmtr.com/dashboard/keys e passe-a pela credencial genérica de
-compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
--e LLM_API_KEY="$LLMTR_API_KEY"
-```
-
-Ids de modelo usam o formato `vendor/model`, por exemplo `qwen/qwen3.8-flash` ou
-`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` é público e lista
-os ids atuais. Alguns modelos dessa listagem suportam apenas a API Responses,
-portanto escolha um cujo `supported_endpoints` inclua `/v1/chat/completions`.
-Este exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [Morse](https://trymorse.ai/inference) é um gateway de LLM compatível com a
-OpenAI e também usa o provedor `openai-compat` existente. Crie uma chave em
-https://console.trymorse.ai e passe-a pela credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
--e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
--e LLM_API_KEY="$MORSE_API_KEY"
-```
-
-Ids de modelo usam o formato `vendor/model`, por exemplo `z-ai/glm-5.3` ou
-`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` é público e
-lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/inference/docs)
-para detalhes. Este exemplo configura apenas o LLM; configure embeddings
-separadamente.
+Qualquer outro serviço compatível com OpenAI, hospedado ou seu, usa as mesmas
+quatro configurações: o provedor, a URL base, um id de modelo do catálogo dele e a
+chave em `LLM_API_KEY`. O ai-memory acrescenta `/chat/completions` a uma URL base
+que termina em um segmento de versão, como `/v1`, e `/v1/chat/completions` a
+qualquer outra. Se o serviço usa um caminho diferente, defina a URL completa
+terminada em `/chat/completions`, que é usada como está. O provedor escolhido
+recebe o conteúdo das sessões que o ai-memory consolida, então escolha um em que
+você confie.
 
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
@@ -4076,7 +4129,8 @@ remoto ou usar um host/porta personalizado.
 --chunk-input-tokens N     (default: 24000; per LLM call, each asking for up
                             to 16K output tokens; 0 = single call asking for
                             up to 64K, so input + 64K must fit the context)
---since "30 days ago"      (git log filter; supports "N days/months/years ago" + YYYY-MM-DD)
+--since "30 days ago"      (git log filter; "N days/weeks/months/years ago" or YYYY-MM-DD,
+                            any other value is refused)
 --exclude-git              (skip commit history)
 --exclude-readme           (skip README)
 --exclude-docs             (skip docs/**/*.md)
@@ -4411,7 +4465,10 @@ Programas; baixe o zip manualmente) e binários dentro de contêineres (atualize
 wrapper/imagem do host em vez disso). O Windows aarch64 ainda não possui um asset de release. Para
 espelhos ou testes herméticos, defina `AI_MEMORY_RELEASE_BASE_URL` (ou
 `release_base_url` em config.toml) para uma base compatível com Releases que sirva
-`{base}/latest/tag` e `{base}/download/<tag>/<asset>` (+ `.sha256`). Essa
+`{base}/latest/tag` e `{base}/download/<tag>/<asset>` (+ `.sha256`). Uma base
+`https://github.com/<owner>/<repo>/releases`, como a de um fork, lê a tag mais
+recente na API do GitHub desse repositório em vez de `{base}/latest/tag`;
+qualquer outra URL do `github.com` é recusada. Essa
 sobreposição é uma fronteira de confiança: o arquivo compactado e o checksum são buscados da mesma
 base, portanto o `.sha256` apenas comprova que a base serviu um par consistente, não que
 o binário seja genuíno. Aponte apenas para origens que você controla. Prefira uma
@@ -4554,7 +4611,98 @@ gravam em `~/.local/share/ai-memory/hooks/`.
   (`bin/deploy`, TLS com cloudflared, gerenciamento de arquivos env)
 - [`docs/usage.md`](usage.md) - handoffs, consultas proativas, UI web, snippet
   de roteamento enxuto + Agent Skills gerenciadas, migração de outras ferramentas de memória e inspeção direta da wiki
-- [`docs/mcp-install.md`](mcp-install.md) - referência de configuração de MCP por cliente para
+- [`docs/mcp-install.md`](../mcp-install.md) - referência de configuração de MCP por cliente para
   cada cliente na [Matriz de compatibilidade do README](../../README.md#support-matrix)
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) - o que realmente está
   em execução dentro do ai-memory
+
+## Desconectar um único perfil Claude realocado
+
+No macOS e no Linux, `disconnect-profile` remove a integração autônoma de um
+único `CLAUDE_CONFIG_DIR` exclusivo e realocado. Ele não invoca `uninstall`, não
+carrega a configuração do servidor, não interrompe serviços, não revoga
+credenciais nem exclui dados de memória. Feche primeiro as sessões do perfil
+selecionado e pause outros gravadores de configuração. O resultado descreve a
+integração persistida para sessões futuras; hooks e conexões MCP já em execução
+não são revogados. Contas e organizações que compartilham um mesmo diretório de
+configuração não podem ser desconectadas de forma independente com este comando.
+
+```sh
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json \
+  --apply --yes --expected-plan-digest <plan_digest>
+```
+
+A prévia não grava nada. O digest obrigatório vincula a identidade da raiz, os
+caminhos selecionados, as identidades e os conteúdos dos arquivos e o endpoint
+MCP. A aplicação recusa um plano alterado. Use `--mcp-url` para o endpoint
+originalmente instalado neste perfil; o padrão é
+`http://127.0.0.1:49374/mcp`. O reconhecedor com escopo aceita apenas as formas
+de comando POSIX geradas (incluindo caminhos entre aspas e caminhos portáteis
+com `$HOME`). Assinaturas ecoadas, comentários e comandos compostos de shell são
+recusados sem alterar o perfil. Ele remove hooks nativos e legados em
+`settings.json`, entradas MCP correspondentes no `.claude.json` do perfil, o
+bloco gerenciado em `CLAUDE.md` e arquivos gerenciados `skills/*/SKILL.md` cujo
+frontmatter nomeia a skill e é imediatamente seguido pelo seu marcador de
+propriedade. Um marcador citado no corpo ou em um bloco de código não indica
+propriedade. Marcadores de instrução dentro de código Markdown ou exemplos HTML
+também são recusados. Esse layout de metadados também oferece suporte aos
+arquivos de skills da v3.5.1. Entradas e arquivos não relacionados permanecem.
+Diretórios de skills vazios também permanecem. A integração local ao projeto
+está fora desse escopo.
+
+Esta primeira implementação recusa layouts de plugin, o diretório `.claude`
+padrão (que pode usar configuração MCP fora de sua raiz), qualquer raiz
+selecionada chamada `.claude`, raízes ou ancestrais com links simbólicos,
+caminhos gerenciados com links simbólicos, arquivos gerenciados com hardlinks,
+arquivos de skills sem marcador e plataformas sem suporte. Os caminhos devem ser
+absolutos; use o caminho físico real, não um alias de link simbólico como `/tmp`
+no macOS. Um diretório é a unidade de isolamento, não uma conta, login, tenant
+ou permissão em nuvem. Vários nomes para o mesmo diretório físico não criam
+perfis independentes.
+
+O relatório JSON possui `schema_version: 1`, `action: "disconnect-profile"`,
+`agent: "claude-code"`, `scope.config_dir` (a grafia fornecida), `plan_digest`,
+`operations` (`path` relativo e `kind`), `completed`, `reason` e
+`recovery_dir`. A prévia retorna `planned` ou `noop`. A aplicação encerra com
+código zero apenas para `applied` ou `noop`; `rejected` e `partial` encerram com
+código diferente de zero. Todos os estados usam o campo `status`. Uma nova
+prévia após uma desconexão concluída retorna `noop` com um novo digest.
+Reutilizar um digest antigo é recusado mesmo quando as alterações foram feitas
+por uma aplicação anterior. A ausência de suporte ao comando ou uma prévia
+rejeitada não é permissão para usar o `uninstall` global como alternativa.
+
+### Concorrência e recuperação
+
+Um bloqueio privado persistente serializa comandos `disconnect-profile`
+participantes. Ele não bloqueia o Claude, instaladores ou editores que ignorem
+esse bloqueio. Cada operação usa descritores relativos ao diretório, verifica
+desvios observados e retém a versão deslocada pela operação atômica. Reescritas
+usam troca atômica; remoções renomeiam para o diretório privado de recuperação
+sem substituir outro arquivo. Uma edição concorrente detectada após a troca
+produz `partial`; a versão deslocada é retida, nunca revertida às cegas sobre um
+segundo gravador. Um diretório renomeado após sua última verificação ainda pode
+receber uma operação por meio de seu descritor fixado. Essas verificações não
+prometem uma transação atômica entre vários arquivos nem proteção contra um
+adversário com as mesmas permissões de sistema de arquivos.
+
+Antes de alterar a integração, a aplicação cria `.ai-memory-disconnect-<id>/`
+com modo `0700`, um manifesto privado e entradas de recuperação por arquivo. O
+manifesto mapeia cada caminho relativo para o seu arquivo de recuperação e para
+os hashes SHA-256 original e substituto. A entrada de recuperação de uma
+reescrita contém o substituto preparado antes da troca e o original deslocado
+após a troca: compare o hash com o manifesto antes de restaurar qualquer coisa.
+Um hash não reconhecido significa que conteúdo concorrente foi preservado. A
+entrada de uma remoção guarda o arquivo deslocado. Nunca restaure às cegas sobre
+uma configuração mais recente. O relatório não contém conteúdo de configuração;
+os arquivos de recuperação podem conter configurações sensíveis e devem
+permanecer privados.
+
+Após uma operação interrompida ou parcial, inspecione o relatório e o manifesto
+privado. Resolva manualmente edições concorrentes e, em seguida, execute uma
+nova prévia e confirme o novo digest para concluir a integração restante.
+Alterações por arquivo já concluídas não precisam ser desfeitas para tentar
+novamente. Os diretórios de recuperação e o bloqueio de coordenação são
+mantidos; remova os diretórios de recuperação apenas após verificar o resultado
+e guardar qualquer versão necessária. Instalações existentes não exigem migração
+nem novo recibo.

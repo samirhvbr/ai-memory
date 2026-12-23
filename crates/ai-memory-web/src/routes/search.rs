@@ -28,6 +28,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use crate::knowledge::MAX_RECALL_CONTEXT_FIELD_BYTES;
 use crate::markdown;
 use crate::state::WebState;
 use crate::templates::{
@@ -100,7 +101,8 @@ pub(crate) async fn handler(
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
     let viewer = super::caller_from_auth(level, viewer);
-    let mut scope = match non_empty(params.scope.as_deref()) {
+    let mut scope = match params.scope.as_deref().map(str::trim) {
+        Some("") => None,
         Some(value) => match value.split_once('/') {
             Some((workspace, project)) if !workspace.is_empty() && !project.is_empty() => {
                 Some((workspace.to_owned(), project.to_owned()))
@@ -184,10 +186,11 @@ pub(crate) async fn handler(
             if query.is_empty() {
                 let recent = match state
                     .reader
-                    .recent_pages_for_project(
+                    .recent_pages_for_project_filtered(
                         resolved.workspace_id,
                         resolved.project_id,
                         RECENT_LIMIT,
+                        filter,
                     )
                     .await
                 {
@@ -293,7 +296,11 @@ pub(crate) async fn handler(
             }
         }
         None => {
-            let recent = match state.reader.recent_pages_global(RECENT_LIMIT, viewer).await {
+            let recent = match state
+                .reader
+                .recent_pages_global_filtered(RECENT_LIMIT, viewer, filter)
+                .await
+            {
                 Ok(recent) => recent,
                 Err(error) => return internal(error),
             };
@@ -505,16 +512,25 @@ fn timing_rows(t: &StreamTimings) -> Vec<TimingRow> {
 }
 
 fn context_href(base: &str, params: &SearchParams, global: bool, limit: usize) -> String {
+    let query = params.q.trim();
+    let kind = non_empty(params.kind.as_deref());
+    let tier = non_empty(params.tier.as_deref());
+    if [Some(query), kind, tier]
+        .into_iter()
+        .flatten()
+        .any(|value| value.len() > MAX_RECALL_CONTEXT_FIELD_BYTES)
+    {
+        // An explanation must reuse the original search inputs. Open the
+        // page directly when those inputs do not fit in its recall context.
+        return base.to_owned();
+    }
     let mut href = format!(
         "{base}?recall_q={}&recall_limit={limit}&recall_global={}",
-        encode_segment(params.q.trim()),
+        encode_segment(query),
         if global { "1" } else { "0" }
     );
-    for (key, value) in [
-        ("recall_kind", params.kind.as_deref()),
-        ("recall_tier", params.tier.as_deref()),
-    ] {
-        if let Some(value) = non_empty(value) {
+    for (key, value) in [("recall_kind", kind), ("recall_tier", tier)] {
+        if let Some(value) = value {
             href.push_str(&format!("&{key}={}", encode_segment(value)));
         }
     }
